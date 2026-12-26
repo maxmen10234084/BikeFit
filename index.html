@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- Sperrt jede Verbindung nach außen, auch die Nutzungsstatistik der MediaPipe-Bibliothek. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob:; connect-src 'self' blob: data:; media-src 'self' blob: mediastream:; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:">
+<meta name="theme-color" content="#0f5f52">
+<title>BikeFit</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><h1>BikeFit</h1></header>
+<nav aria-label="Bereiche">
+  <button type="button" data-view="prepare">Vorbereiten</button>
+  <button type="button" data-view="measure">Messen</button>
+  <button type="button" data-view="log">Protokoll</button>
+</nav>
+<noscript>Bitte JavaScript einschalten.</noscript>
+<main>
+<section id="prepare" hidden>
+  <h2>Vorbereiten</h2>
+  <p>Videos und Daten bleiben auf deinem Handy.</p>
+  <h3>Startwert für die Sattelhöhe</h3>
+  <p>Barfuß an die Wand stellen, Buch fest in den Schritt drücken, Höhe bis zum Boden messen.</p>
+  <label>Schrittlänge in cm <input id="inseam" type="number" inputmode="decimal" step="0.1" min="60" max="105"></label>
+  <p id="start-height" role="status"></p>
+  <h3>Bevor du etwas verstellst</h3>
+  <ul>
+    <li>Jetzige Sattelhöhe und Sattelposition mit Klebeband markieren und im Protokoll eintragen.</li>
+    <li>Sattel mit der iPhone-App „Maßband“ (Wasserwaage) waagerecht stellen.</li>
+    <li>Sattelstütze nie über die Markierung hinaus ausziehen. Schrauben mit dem aufgedruckten Drehmoment anziehen.</li>
+  </ul>
+  <h3>Aufbau für die Seitenansicht</h3>
+  <ul>
+    <li>Rad waagerecht auf die Rolle, Vorderrad unterlegen.</li>
+    <li>Handy quer, auf Hüfthöhe, etwa 3 m entfernt, genau seitlich und gerade. Es muss fest stehen.</li>
+    <li>Ganzer Körper und beide Räder im Bild, gutes Licht, keine zweite Person.</li>
+    <li>Enge Kleidung und Radschuhe. Ein Aufkleber auf dem seitlichen Hüftknochen hilft beim Prüfen.</li>
+    <li>5 Minuten einfahren. Dann locker treten, Hände an den Bremsgriffen.</li>
+  </ul>
+  <h3>Aufbau für die Frontansicht</h3>
+  <p>Erst wenn die Seitenansicht passt: Handy etwa 3 m mittig vor das Rad, auf Kniehöhe. Beide Beine müssen ganz zu sehen sein.</p>
+  <button type="button" class="primary" data-view="measure">Weiter zum Messen</button>
+</section>
+
+<section id="measure" hidden>
+  <h2>Messen</h2>
+  <div id="choose">
+    <fieldset><legend>Ansicht</legend>
+      <label><input type="radio" name="angle" value="side" checked> Seite</label>
+      <label><input type="radio" name="angle" value="front"> Von vorn</label>
+    </fieldset>
+    <fieldset><legend>Haltung</legend>
+      <label><input type="radio" name="style" value="komfort" checked> Komfort</label>
+      <label><input type="radio" name="style" value="sportlich"> Sportlich</label>
+    </fieldset>
+    <p id="round" role="status"></p>
+    <button type="button" class="primary" id="live-start">Live-Kamera öffnen</button>
+    <label class="button">Video von der Kamera-App wählen<input id="file" type="file" accept="video/*" class="visually-hidden"></label>
+    <p class="hint">Reserve, falls die Live-Kamera nicht läuft: 30 Sekunden mit der Kamera-App filmen und hier wählen. Keine Zeitlupe.</p>
+  </div>
+  <p id="message" role="alert"></p>
+
+  <div id="live" hidden>
+    <div class="stage"><video id="camera" muted playsinline></video><canvas id="live-canvas"></canvas>
+      <p id="countdown" aria-live="assertive"></p></div>
+    <div class="side"><div id="live-values" class="values"></div>
+    <p id="live-status" role="status"></p>
+    <button type="button" class="primary" id="record">Messung starten</button>
+    <button type="button" id="flip">Kamera wechseln</button>
+    <button type="button" id="live-stop">Schließen</button></div>
+    <p class="hint">Live-Werte dienen der Orientierung. „Messung starten“ gibt dir 15 Sekunden zum Losfahren und nimmt dann 30 Sekunden auf. Währenddessen pausieren die Live-Werte, damit die Aufnahme nicht ruckelt. Handy nicht sperren.</p>
+  </div>
+
+  <div id="busy" hidden>
+    <label for="progress" id="busy-text">Analyse läuft</label>
+    <progress id="progress" max="1" value="0"></progress>
+    <button type="button" id="cancel">Abbrechen</button>
+  </div>
+
+  <div id="check" hidden>
+    <h3>Punkte prüfen</h3>
+    <p>Sitzt ein Punkt falsch, zieh ihn auf das Gelenk. Zum Feineinstellen Punkt antippen und die Pfeile nutzen.</p>
+    <div id="shots"></div>
+    <fieldset id="complaints"><legend>Hast du gerade Beschwerden?</legend>
+      <label><input type="checkbox" value="keine"> Keine</label>
+      <label><input type="checkbox" value="knie"> Knie</label>
+      <label><input type="checkbox" value="ruecken"> Rücken / Nacken</label>
+      <label><input type="checkbox" value="haende"> Hände</label>
+      <label><input type="checkbox" value="sitz"> Sitzbereich</label>
+      <label><input type="checkbox" value="severe"> Taubheit, starke oder anhaltende Schmerzen</label>
+    </fieldset>
+    <p id="check-message" role="alert"></p>
+    <button type="button" class="primary" id="evaluate">Punkte passen – auswerten</button>
+    <button type="button" id="discard">Verwerfen</button>
+  </div>
+
+  <div id="result" hidden>
+    <div class="card" id="advice" tabindex="-1"></div>
+    <div id="result-values" class="values"></div>
+    <div id="compare"></div>
+    <button type="button" class="primary" id="next">Neue Messung</button>
+    <button type="button" data-view="log">Maße eintragen</button>
+  </div>
+</section>
+
+<section id="log" hidden>
+  <h2>Protokoll</h2>
+  <h3>Aktuelle Maße</h3>
+  <form id="setup">
+    <label>Sattelhöhe (mm)<input name="saddleHeight" type="number" inputmode="decimal" step="any"></label>
+    <label>Sattelspitze hinter Tretlager (mm)<input name="setback" type="number" inputmode="decimal" step="any"></label>
+    <label>Sattelneigung (Grad)<input name="tilt" type="text" inputmode="text"></label>
+    <label>Lenkerhöhe über Boden (mm)<input name="barHeight" type="number" inputmode="decimal" step="any"></label>
+    <label>Sattelspitze bis Lenker (mm)<input name="reach" type="number" inputmode="decimal" step="any"></label>
+  </form>
+  <p class="hint">Sattelhöhe: Mitte Tretlager bis Satteloberkante. Änderungen werden sofort gespeichert und bei der nächsten Messung mit festgehalten.</p>
+  <h3>Messungen</h3>
+  <div id="entries"></div>
+  <button type="button" id="share">Als Text teilen</button>
+  <button type="button" id="new-baseline">Aufbau geändert: neu mit 2 Messungen starten</button>
+  <button type="button" id="clear">Alles löschen</button>
+  <p id="log-message" role="status"></p>
+  <p class="hint">Safari kann gespeicherte Daten nach längerer Zeit löschen. Teile das Protokoll, wenn du es behalten willst.</p>
+</section>
+</main>
+<footer><p>Kein medizinisches Gerät. Bei Schmerzen oder Taubheit nicht weiter verstellen und fachlichen Rat holen.</p></footer>
+<video id="clip" muted playsinline preload="auto" aria-hidden="true"></video>
+<script type="module" src="app.js"></script>
+</body>
+</html>

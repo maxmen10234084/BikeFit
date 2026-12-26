@@ -1,0 +1,679 @@
+import * as F from './fit.js';
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, props = {}, ...children) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+};
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const num = (v, digits = 0) => v.toFixed(digits).replace('.', ',').replace(/^-/, '−');
+const chosen = (name) => document.querySelector(`input[name=${name}]:checked`).value;
+
+// ---------- Speicher ----------
+const KEY = 'bikefit';
+let store = { setup: {}, entries: [], knees: [], baseline: false };
+try { store = { ...store, ...JSON.parse(localStorage.getItem(KEY)) }; } catch { /* privater Modus: ohne Speicher weiter */ }
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(store)); return true; } catch { return false; }
+}
+
+// ---------- Navigation ----------
+function show(view) {
+  if (view !== 'measure') closeLive();
+  for (const s of document.querySelectorAll('main > section')) s.hidden = s.id !== view;
+  for (const b of document.querySelectorAll('nav button')) b.toggleAttribute('aria-current', b.dataset.view === view);
+  if (view === 'log') renderLog();
+  if (view === 'measure') renderRound();
+  scrollTo(0, 0);
+}
+document.addEventListener('click', (e) => { const v = e.target.closest?.('[data-view]')?.dataset.view; if (v) show(v); });
+function panel(name) {
+  for (const id of ['choose', 'live', 'busy', 'check', 'result']) $(id).hidden = id !== name;
+}
+function renderRound() {
+  const front = chosen('angle') === 'front';
+  $('round').textContent = front || store.baseline ? ''
+    : store.knees.length ? 'Jetzt die zweite Messung, ohne vorher etwas zu verstellen.'
+      : 'Zum Start misst du zweimal, ohne etwas zu verstellen. So sehen wir, ob der Aufbau zuverlässig ist.';
+}
+document.querySelectorAll('input[name=angle]').forEach((i) => i.addEventListener('change', renderRound));
+
+// ---------- Erkennung ----------
+let detectorPromise;
+/** Liefert null, wenn die Erkennung auf diesem Gerät nicht läuft. */
+function getDetector() {
+  detectorPromise ??= (async () => {
+    const { FilesetResolver, PoseLandmarker } = await import('./vendor/vision_bundle.mjs');
+    const files = await FilesetResolver.forVisionTasks(new URL('vendor/wasm', document.baseURI).href);
+    return PoseLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: 'vendor/pose_landmarker_full.task', delegate: 'CPU' },
+      canvas: document.createElement('canvas'), // sonst OffscreenCanvas, das nicht jedes WebKit mit WebGL anbietet
+      runningMode: 'IMAGE', numPoses: 1, // VIDEO verfolgt Punkte von Bild zu Bild und driftet am schnellen Bein um bis zu 15°
+    });
+  })();
+  return detectorPromise.catch((error) => {
+    console.error(error);
+    detectorPromise = undefined; // nächster Versuch darf neu laden
+    return null;
+  });
+}
+function detect(detector, source) {
+  const result = detector.detect(source);
+  const lm = result.landmarks[0];
+  result.close?.();
+  return lm ? lm.map((p) => ({ x: p.x * source.width, y: p.y * source.height, visibility: p.visibility })) : null;
+}
+
+// ---------- Video ----------
+const clip = $('clip');
+const picture = el('canvas');
+let cancelled = false;
+const once = (target, good, ms) => new Promise((resolve, reject) => {
+  const done = (fn, v) => () => { clearTimeout(timer); target.removeEventListener(good, ok); target.removeEventListener('error', bad); fn(v); };
+  const ok = done(resolve);
+  const bad = done(reject, new Error('video'));
+  const timer = setTimeout(bad, ms);
+  target.addEventListener(good, ok);
+  target.addEventListener('error', bad);
+});
+async function openClip(blob) {
+  if (clip.src) URL.revokeObjectURL(clip.src);
+  const ready = once(clip, 'loadeddata', 20000);
+  clip.src = URL.createObjectURL(blob);
+  clip.load();
+  clip.play().then(() => clip.pause(), () => {}); // Safari liefert Bilder erst nach play()
+  await ready;
+  clip.pause();
+  if (!Number.isFinite(clip.duration)) { // Aufnahmen aus dem Browser kennen ihre Länge oft nicht
+    const known = once(clip, 'durationchange', 10000);
+    clip.currentTime = 1e7;
+    await known;
+  }
+  if (!clip.videoWidth || !Number.isFinite(clip.duration)) throw new Error('video');
+}
+async function drawAt(t, canvas) {
+  t = Math.min(Math.max(0, t), Math.max(0, clip.duration - 0.05));
+  if (Math.abs(clip.currentTime - t) > 0.001 || clip.seeking) {
+    const ready = once(clip, 'seeked', 8000);
+    clip.currentTime = t;
+    await ready;
+  }
+  const scale = Math.min(1, 1280 / Math.max(clip.videoWidth, clip.videoHeight));
+  canvas.width = Math.round(clip.videoWidth * scale);
+  canvas.height = Math.round(clip.videoHeight * scale);
+  canvas.getContext('2d').drawImage(clip, 0, 0, canvas.width, canvas.height);
+}
+
+const ERRORS = {
+  person: 'Die App hat dich im Video nicht zuverlässig erkannt. Ganzer Körper im Bild, helles Licht, keine zweite Person?',
+  cycles: 'Zu wenige gleichmäßige Kurbelumdrehungen erkannt. Bitte 30 Sekunden am Stück treten und das Handy fest hinstellen.',
+  spread: 'Die Werte schwanken zu stark. Handy fest hinstellen, ruhig und gleichmäßig treten, enge Kleidung tragen.',
+};
+const WARNINGS = {
+  hidden: 'Hüfte, Knie oder Knöchel sind zum Teil verdeckt. Prüfe die Punkte besonders genau.',
+  oblique: 'Die Kamera steht vermutlich schräg. Stell sie genau seitlich zum Rad, sonst sind die Winkel falsch.',
+};
+const MANUAL = ' Du kannst neu filmen oder unten von Hand messen: Bild suchen und Punkte selbst setzen.';
+
+async function analyze(blob, angle) {
+  $('message').textContent = '';
+  cancelled = false;
+  panel('busy');
+  $('progress').value = 0;
+  $('busy-text').textContent = 'Video und Erkennung werden geladen';
+  try {
+    await openClip(blob);
+  } catch {
+    panel('choose');
+    $('message').textContent = 'Dieses Video lässt sich nicht öffnen. Bitte neu aufnehmen oder ein anderes wählen.';
+    return;
+  }
+  try {
+    const detector = await getDetector();
+    let result = { error: 'model' };
+    if (detector) {
+      const length = Math.min(10, clip.duration);
+      const start = (clip.duration - length) / 2;
+      const count = Math.floor(length * 30);
+      const frames = [];
+      for (let i = 0; i < count; i++) {
+        if (cancelled) { panel('choose'); return; }
+        const t = start + i / 30;
+        await drawAt(t, picture);
+        frames.push({ t, lm: detect(detector, picture) });
+        $('progress').value = (i + 1) / count;
+        $('busy-text').textContent = `Analyse läuft: ${Math.round(((i + 1) / count) * 100)} %`;
+        if (i % 5 === 0) await wait(0); // Abbrechen muss ankommen
+      }
+      result = angle === 'side' ? F.analyzeSide(frames) : F.analyzeFront(frames);
+    }
+    if (cancelled) { panel('choose'); return; }
+    await openCheck(result, angle, detector);
+  } catch (error) {
+    console.error(error);
+    await openCheck({ error: 'model' }, angle, null).catch(() => {
+      panel('choose');
+      $('message').textContent = 'Die Analyse ist fehlgeschlagen. Bitte lade die Seite neu und versuche es mit einem neuen Video.';
+    });
+  }
+}
+$('cancel').addEventListener('click', () => { cancelled = true; });
+$('file').addEventListener('change', (e) => {
+  const [file] = e.target.files;
+  e.target.value = '';
+  if (file) analyze(file, chosen('angle'));
+});
+
+// ---------- Punkte prüfen ----------
+const NAMES = {
+  shoulder: 'Schulter', elbow: 'Ellbogen', wrist: 'Handgelenk', hip: 'Hüfte', knee: 'Knie', ankle: 'Knöchel',
+  kneeFront: 'Knie vorn, unter der Kniescheibe', pedal: 'Pedalachse',
+};
+const TEMPLATE = { // Anteile des Bildes, wenn nichts erkannt wurde
+  bottom: { shoulder: [0.6, 0.2], elbow: [0.68, 0.32], wrist: [0.75, 0.4], hip: [0.4, 0.38], knee: [0.52, 0.58], ankle: [0.48, 0.8] },
+  forward: { kneeFront: [0.6, 0.5], pedal: [0.6, 0.72] },
+  left: { knee: [0.6, 0.5], ankle: [0.6, 0.75] },
+  right: { knee: [0.4, 0.5], ankle: [0.4, 0.75] },
+};
+const LINES = [['wrist', 'elbow'], ['elbow', 'shoulder'], ['shoulder', 'hip'], ['hip', 'knee'], ['knee', 'ankle']];
+let session;
+
+function shotPoints(kind, lm) {
+  if (kind === 'left' || kind === 'right') {
+    const o = kind === 'left' ? 0 : 1;
+    return { knee: lm[25 + o], ankle: lm[27 + o] };
+  }
+  return F.sidePoints(lm, session.auto?.dir ?? F.direction(lm))[kind];
+}
+
+async function openCheck(result, angle, detector) {
+  const auto = result.error ? null : result;
+  session = { angle, auto, detector, shots: {} };
+  $('message').textContent = result.error
+    ? (ERRORS[result.error] ?? 'Die automatische Erkennung läuft auf diesem Gerät gerade nicht.') + MANUAL
+    : result.warnings.map((w) => WARNINGS[w]).join(' ');
+  $('shots').replaceChildren();
+  $('check-message').textContent = '';
+  for (const box of $('complaints').querySelectorAll('input')) box.checked = false;
+  panel('check');
+  const middle = clip.duration / 2;
+  const list = angle === 'side'
+    ? [['bottom', 'Pedal ganz unten', 'Vorderes Bein: Pedal am tiefsten Punkt', auto?.bottomT],
+      ['forward', 'Pedal ganz vorn', 'Kurbel waagerecht nach vorn. Ein Punkt vorn unter die Kniescheibe, einer auf die Pedalachse', auto?.forwardT]]
+    : [['left', 'Linkes Bein', 'Dein linkes Bein in der Abwärtsbewegung, Pedal auf halber Höhe', auto?.leftT],
+      ['right', 'Rechtes Bein', 'Dein rechtes Bein in der Abwärtsbewegung, Pedal auf halber Höhe', auto?.rightT]];
+  for (const [kind, title, help, t] of list) await buildShot(kind, title, help, t ?? middle);
+}
+
+async function buildShot(kind, title, help, t) {
+  const shot = { kind, t, points: {}, manual: !session.auto, crop: null, unset: new Set() };
+  session.shots[kind] = shot;
+  const source = el('canvas');
+  const view = el('canvas', { className: 'picture' });
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const loupe = el('canvas', { className: 'loupe', width: 220, height: 220, hidden: true });
+  const frame = el('div', { className: 'frame' }, view, svg, loupe);
+  const reading = el('p', { className: 'reading' });
+  const slider = el('input', { type: 'range', min: 0, max: clip.duration, step: 0.01, value: t });
+  slider.setAttribute('aria-label', `Bild wählen: ${title}`);
+  const buttons = {};
+  let active = Object.keys(TEMPLATE[kind])[0];
+
+  const place = () => {
+    const c = shot.crop;
+    for (const [name, b] of Object.entries(buttons)) {
+      const p = shot.points[name];
+      b.style.left = `${((p.x - c.x) / c.w) * 100}%`;
+      b.style.top = `${((p.y - c.y) / c.h) * 100}%`;
+      b.classList.toggle('active', name === active);
+    }
+    svg.setAttribute('viewBox', `${c.x} ${c.y} ${c.w} ${c.h}`);
+    svg.replaceChildren(...LINES.filter(([a, b]) => shot.points[a] && shot.points[b]).map(([a, b]) => {
+      const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+      for (const [k, v] of Object.entries({ x1: shot.points[a].x, y1: shot.points[a].y, x2: shot.points[b].x, y2: shot.points[b].y })) line.setAttribute(k, v);
+      return line;
+    }));
+    reading.textContent = shot.unset.size ? `Noch setzen: ${[...shot.unset].map((n) => NAMES[n]).join('; ')}` : shotText(shot);
+  };
+  const move = (name, dx, dy) => {
+    const p = shot.points[name];
+    shot.unset.delete(name);
+    shot.points[name] = { x: Math.max(0, Math.min(source.width, p.x + dx)), y: Math.max(0, Math.min(source.height, p.y + dy)) };
+    place();
+  };
+  const magnify = (name) => {
+    const p = shot.points[name];
+    const r = shot.crop.w * 0.07;
+    const c = loupe.getContext('2d');
+    c.fillRect(0, 0, 220, 220);
+    c.drawImage(source, p.x - r, p.y - r, 2 * r, 2 * r, 0, 0, 220, 220);
+    c.strokeStyle = '#ff5a36'; c.lineWidth = 3;
+    c.strokeRect(109, 80, 2, 60); c.strokeRect(80, 109, 60, 2);
+    const left = p.x > shot.crop.x + shot.crop.w / 2;
+    loupe.style.left = left ? '4px' : 'auto';
+    loupe.style.right = left ? 'auto' : '4px';
+  };
+  for (const name of Object.keys(TEMPLATE[kind])) {
+    const b = el('button', { type: 'button', className: 'point', title: NAMES[name] });
+    b.setAttribute('aria-label', `${NAMES[name]}, mit Pfeiltasten verschieben`);
+    let last = null;
+    b.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      b.focus({ preventScroll: true });
+      b.setPointerCapture(e.pointerId);
+      last = e; active = name; loupe.hidden = false; place(); magnify(name);
+    });
+    b.addEventListener('pointermove', (e) => {
+      if (!last) return;
+      const k = shot.crop.w / view.clientWidth;
+      move(name, (e.clientX - last.clientX) * k, (e.clientY - last.clientY) * k);
+      last = e; magnify(name);
+    });
+    for (const end of ['pointerup', 'pointercancel']) b.addEventListener(end, () => { last = null; loupe.hidden = true; });
+    b.addEventListener('focus', () => { active = name; place(); });
+    b.addEventListener('keydown', (e) => {
+      const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+      if (d) { e.preventDefault(); move(name, ...d); }
+    });
+    buttons[name] = b;
+    frame.append(b);
+  }
+
+  const load = async (time) => {
+    await drawAt(time, source);
+    shot.t = time;
+    const lm = session.detector && detect(session.detector, source);
+    if (lm) { shot.points = shotPoints(kind, lm); shot.unset.clear(); }
+    else if (!shot.points[active]) {
+      shot.points = Object.fromEntries(Object.entries(TEMPLATE[kind]).map(([n, [x, y]]) => [n, { x: x * source.width, y: y * source.height }]));
+      shot.unset = new Set(Object.keys(shot.points)); // Vorlage, noch kein Messwert
+    }
+    shot.outward = lm ? F.outwardOf(lm, kind) : (kind === 'left' ? 1 : -1);
+    shot.auto = { ...shot.points };
+    // Auf den Körper zoomen, damit ein Fingertipp genau genug ist.
+    const all = Object.values(shot.points);
+    const span = (k) => Math.max(...all.map((p) => p[k])) - Math.min(...all.map((p) => p[k]));
+    const size = lm ? Math.max(span('x'), span('y'), 60) * (kind === 'bottom' ? 1.4 : 2) : Infinity;
+    const w = Math.min(source.width, size);
+    const h = Math.min(source.height, size);
+    const at = (k, len, max) => Math.max(0, Math.min(max - len, Math.min(...all.map((p) => p[k])) + span(k) / 2 - len / 2));
+    shot.crop = { x: at('x', w, source.width), y: at('y', h, source.height), w, h };
+    view.width = 1000; view.height = Math.round((1000 * h) / w);
+    view.getContext('2d').drawImage(source, shot.crop.x, shot.crop.y, w, h, 0, 0, view.width, view.height);
+    place();
+  };
+  // Bilder nacheinander laden: beide Standbilder teilen sich ein Video.
+  const seek = (time) => {
+    shot.manual = true;
+    slider.value = time;
+    queue = queue.then(() => load(Number(slider.value))).catch(() => { $('check-message').textContent = 'Dieses Bild lässt sich nicht laden. Bitte ein anderes wählen.'; });
+  };
+  slider.addEventListener('change', () => seek(slider.value));
+  const step = (d, label) => { const b = el('button', { type: 'button', textContent: d < 0 ? '‹' : '›', onclick: () => seek(Number(slider.value) + d / 30) }); b.setAttribute('aria-label', label); return b; };
+  const nudge = [['←', -1, 0, 'links'], ['↑', 0, -1, 'oben'], ['↓', 0, 1, 'unten'], ['→', 1, 0, 'rechts']].map(([textContent, dx, dy, word]) => {
+    const b = el('button', { type: 'button', textContent, onclick: () => move(active, dx, dy) });
+    b.setAttribute('aria-label', `Punkt nach ${word}`);
+    return b;
+  });
+  $('shots').append(el('div', { className: 'shot' }, el('h4', { textContent: title }), el('p', { className: 'hint', textContent: help }),
+    frame, reading, el('div', { className: 'nudge' }, ...nudge),
+    el('p', { className: 'hint', textContent: 'Falsches Bild? Hier ein anderes suchen (zählt dann als Handmessung):' }),
+    el('div', { className: 'time' }, step(-1, 'Ein Bild zurück'), slider, step(1, 'Ein Bild vor'))));
+  await load(t);
+}
+let queue = Promise.resolve();
+
+/** Wert eines Standbilds; automatisch gemessen gilt der Median plus deine Korrektur. */
+function shotValues(shot) {
+  const { auto } = session;
+  const measure = (p) => {
+    if (shot.kind === 'bottom') return F.bottomAngles(p);
+    if (shot.kind === 'forward') {
+      const b = session.shots.bottom.points;
+      const dir = auto?.dir ?? (b.shoulder.x >= b.hip.x ? 1 : -1);
+      return { kops: F.kneeOverPedal(p, dir, auto?.shank ?? Math.hypot(b.knee.x - b.ankle.x, b.knee.y - b.ankle.y)) };
+    }
+    return { [shot.kind]: F.lean(p.knee, p.ankle, shot.outward) };
+  };
+  const now = measure(shot.points);
+  if (shot.manual) return now;
+  const before = measure(shot.auto);
+  return Object.fromEntries(Object.keys(now).map((k) => [k, auto[k] + now[k] - before[k]]));
+}
+const kopsText = (v) => (Math.abs(v) <= F.KOPS ? 'im Lot' : v > 0 ? 'Knie davor' : 'Knie dahinter');
+const leanText = (v) => (Math.abs(v) < 0.5 ? 'gerade' : `${num(Math.abs(v))}° ${v > 0 ? 'außen' : 'innen'}`);
+function shotText(shot) {
+  const v = shotValues(shot);
+  if (shot.kind === 'bottom') return `Knie ${num(v.knee)}° · Rumpf ${num(v.trunk)}° · Ellbogen ${num(v.elbow)}°`;
+  if (shot.kind === 'forward') return `Knie zur Pedalachse: ${kopsText(v.kops)}`;
+  return `Unterschenkel: ${leanText(v[shot.kind])}`;
+}
+
+// ---------- Ergebnis ----------
+function valueCards(m, style) {
+  const card = (label, text, ok, target) => el('div', {}, label,
+    el('strong', { textContent: text, className: ok === null ? '' : ok ? 'good' : 'bad' }),
+    el('small', { textContent: ok === null ? target : `${ok ? '✓ passt' : '✗ außerhalb'} · ${target}` }));
+  const range = (label, v, [lo, hi]) => card(label, Number.isFinite(v) ? `${num(v)}°` : '–', Number.isFinite(v) ? v >= lo && v <= hi : null, `Ziel ${lo}–${hi}°`);
+  if ('left' in m) {
+    return [['Linkes Knie', m.left], ['Rechtes Knie', m.right]].map(([l, v]) => card(l, Number.isFinite(v) ? leanText(v) : '–', Number.isFinite(v) ? Math.abs(v) <= F.LEAN : null, `Faustregel bis ${F.LEAN}°`));
+  }
+  const cards = [range('Knie, Pedal unten', m.knee, F.KNEE), range('Rumpf', m.trunk, F.TRUNK[style]), range('Ellbogen', m.elbow, F.ELBOW)];
+  if ('kops' in m) cards.push(card('Knie über Pedal', kopsText(m.kops), Math.abs(m.kops) <= F.KOPS, 'grober Startwert'));
+  return cards;
+}
+
+$('complaints').addEventListener('change', (e) => {
+  if (!e.target.checked) return;
+  for (const b of $('complaints').querySelectorAll('input')) {
+    if (e.target.value === 'keine' ? b !== e.target : b.value === 'keine') b.checked = false;
+  }
+});
+$('evaluate').addEventListener('click', () => {
+  const ticked = [...$('complaints').querySelectorAll('input:checked')].map((b) => b.value);
+  if (!ticked.length) { $('check-message').textContent = 'Bitte gib noch an, ob du Beschwerden hast.'; return; }
+  const shots = Object.values(session.shots);
+  if (shots.some((s) => s.unset.size)) { $('check-message').textContent = 'Bitte setze erst alle Punkte auf die Gelenke. Unter jedem Bild steht, welche noch fehlen.'; return; }
+  const m = Object.assign({}, ...shots.map(shotValues));
+  if (!Object.values(m).every(Number.isFinite)) { $('check-message').textContent = 'Zwei Punkte liegen aufeinander. Bitte setze alle Punkte.'; return; }
+  const severe = ticked.includes('severe');
+  const complaints = ticked.filter((c) => c !== 'severe' && c !== 'keine');
+  const style = chosen('style');
+  const manual = shots.some((s) => s.manual);
+  let rec;
+  const oblique = session.auto?.warnings.includes('oblique') && !session.shots.bottom.manual;
+  if (session.angle === 'front') rec = F.recommendFront(m, { severe });
+  else if (oblique && !severe) rec = { id: 'oblique', evidence: '', title: 'Kamera gerade stellen, dann neu messen', why: 'Das Handy stand schräg zum Rad. Die Winkel wären falsch, deshalb gibt es keine Einstell-Empfehlung. Steht es sicher genau seitlich? Dann verschiebe beim nächsten Prüfen unter „Pedal ganz unten“ den Regler zum tiefsten Pedalpunkt, das zählt als Handmessung.' };
+  else {
+    rec = F.recommendSide(m, { style, complaints, severe });
+    if (!store.baseline && !oblique) {
+      store.knees.push(m.knee);
+      const state = F.repeatState(store.knees);
+      if (state === 'ok') store.baseline = true;
+      else if (!severe) {
+        rec = state === 'again'
+          ? { id: 'again', evidence: '', title: 'Noch einmal messen, nichts verstellen', why: 'Stimmen beide Messungen überein, bekommst du die erste Empfehlung.' }
+          : { id: 'differs', evidence: '', title: 'Messung noch nicht zuverlässig', why: `Die letzten beiden Kniewinkel liegen ${num(Math.abs(store.knees.at(-1) - store.knees.at(-2)))}° auseinander, erlaubt sind 3°. Steht das Handy fest, waagerecht und genau seitlich? Sitzen die Punkte auf den Gelenken? Dann miss noch einmal, ohne etwas zu verstellen.` };
+      }
+    }
+  }
+  const previous = store.entries.find((e) => e.angle === session.angle);
+  store.entries.unshift({ date: new Date().toISOString(), angle: session.angle, m, style, manual, complaints, severe, setup: { ...store.setup }, advice: rec.title });
+  const stored = save();
+
+  const advice = $('advice');
+  advice.replaceChildren(el('h3', { textContent: rec.title }), el('p', { textContent: rec.why }));
+  if (rec.evidence) advice.append(el('p', { className: 'hint', textContent: `Grundlage: ${rec.evidence}.` }));
+  if (manual) advice.append(el('p', { className: 'hint', textContent: 'Handmessung an einem Einzelbild, daher ungenauer.' }));
+  if (rec.id.startsWith('saddle') || rec.id.startsWith('bar')) advice.append(el('p', { textContent: 'Nur diese eine Sache ändern, neue Maße eintragen, neu messen. Mindesteinstecktiefe und Drehmoment beachten.' }));
+  if (rec.id !== 'stop') for (const tip of F.complaintTips(complaints)) advice.append(el('p', { textContent: tip }));
+  if (!stored) advice.append(el('p', { className: 'bad', textContent: 'Speichern nicht möglich (privater Modus?). Notiere dir die Werte.' }));
+  $('result-values').replaceChildren(...valueCards(m, style));
+  $('compare').replaceChildren(...(previous ? [compareTable(previous.m, m)] : []));
+  $('message').textContent = '';
+  if (rec.id === 'ok' && session.angle === 'side') document.querySelector('input[name=angle][value=front]').checked = true;
+  if (rec.id === 'front') document.querySelector('input[name=angle][value=side]').checked = true;
+  session = null;
+  panel('result');
+  scrollTo(0, 0);
+  advice.focus();
+});
+const LABELS = { knee: 'Knie', trunk: 'Rumpf', elbow: 'Ellbogen', kops: 'Knie über Pedal', left: 'Linkes Knie', right: 'Rechtes Knie' };
+const valueText = (k, v) => (k === 'kops' ? kopsText(v) : k === 'left' || k === 'right' ? leanText(v) : `${num(v)}°`);
+function compareTable(before, now) {
+  return el('table', {}, el('tr', {}, el('th', { textContent: 'Vergleich' }), el('th', { textContent: 'Vorher' }), el('th', { textContent: 'Jetzt' })),
+    ...Object.keys(now).map((k) => el('tr', {}, el('td', { textContent: LABELS[k] }), el('td', { textContent: valueText(k, before[k]) }), el('td', { textContent: valueText(k, now[k]) }))));
+}
+const restart = () => { $('message').textContent = ''; session = null; panel('choose'); renderRound(); scrollTo(0, 0); };
+$('next').addEventListener('click', restart);
+$('discard').addEventListener('click', restart);
+
+// ---------- Live-Kamera ----------
+const camera = $('camera');
+let stream = null;
+let facing = 'environment';
+let liveId = 0; // jede neue Live-Sitzung macht alte Schleifen ungültig
+let recording = false;
+let recorder = null;
+let wakeLock = null;
+let audio = null;
+
+function closeLive() {
+  liveId++;
+  recording = false;
+  if (recorder && recorder.state !== 'inactive') recorder.stop();
+  recorder = null;
+  stream?.getTracks().forEach((t) => t.stop());
+  stream = null;
+  camera.srcObject = null;
+  wakeLock?.release().catch(() => {});
+  wakeLock = null;
+  $('live').classList.remove('recording');
+  $('countdown').textContent = '';
+  if (!$('live').hidden) { panel('choose'); renderRound(); }
+}
+async function openLive() {
+  closeLive();
+  const id = liveId;
+  $('message').textContent = '';
+  $('live-values').replaceChildren();
+  $('live-start').disabled = true;
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('unsupported');
+    const media = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
+    if (id !== liveId) { media.getTracks().forEach((t) => t.stop()); return; }
+    stream = media;
+    stream.getVideoTracks()[0].addEventListener('ended', () => {
+      if (id !== liveId) return;
+      closeLive();
+      $('message').textContent = 'Die Kamera wurde unterbrochen. Bitte öffne sie erneut.';
+    });
+    camera.srcObject = stream;
+    panel('live');
+    $('live').scrollIntoView();
+    $('record').disabled = false;
+    $('flip').disabled = false;
+    await camera.play();
+  } catch (error) {
+    if (id !== liveId) return;
+    closeLive();
+    $('message').textContent = error.name === 'NotAllowedError'
+      ? 'Die Kamera ist nicht erlaubt. In Safari links in der Adresszeile auf das Seitenmenü tippen, dann Website-Einstellungen, Kamera, Erlauben. Oder nutze die Kamera-App.'
+      : 'Die Live-Kamera läuft hier nicht. Nimm das Video mit der Kamera-App auf und wähle es aus.';
+    return;
+  } finally {
+    $('live-start').disabled = false;
+  }
+  wakeLock = await navigator.wakeLock?.request('screen').catch(() => null) ?? null;
+  $('live-status').textContent = 'Erkennung wird geladen …';
+  const detector = await getDetector();
+  if (id !== liveId) return;
+  if (!detector) { $('live-status').textContent = 'Live-Winkel laufen auf diesem Gerät nicht. Die Aufnahme geht trotzdem, danach setzt du die Punkte selbst.'; return; }
+  liveLoop(id, detector, chosen('angle')).catch((error) => {
+    console.error(error);
+    if (id === liveId) $('live-status').textContent = 'Live-Winkel sind ausgefallen. Die Aufnahme geht trotzdem.';
+  });
+}
+async function liveLoop(id, detector, angle) {
+  const canvas = $('live-canvas');
+  const input = el('canvas');
+  let frames = [];
+  let shown = 0;
+  while (id === liveId) {
+    await new Promise((r) => requestAnimationFrame(r));
+    if (recording || camera.readyState < 2 || document.hidden) { frames = []; if (recording) await wait(200); continue; }
+    const scale = 640 / Math.max(camera.videoWidth, camera.videoHeight);
+    input.width = Math.round(camera.videoWidth * scale);
+    input.height = Math.round(camera.videoHeight * scale);
+    input.getContext('2d').drawImage(camera, 0, 0, input.width, input.height);
+    const now = performance.now();
+    const lm = detect(detector, input);
+    frames.push({ t: now / 1000, lm });
+    frames = frames.filter((f) => f.t > now / 1000 - 5);
+    canvas.width = input.width; canvas.height = input.height;
+    drawLive(canvas, lm, angle);
+    if (now - shown < 300) continue;
+    shown = now;
+    const m = angle === 'side' ? F.analyzeSide(frames, 2) : F.analyzeFront(frames, 2);
+    const p = lm && F.sidePoints(lm, F.direction(lm)).bottom;
+    // Rumpf und Ellbogen gelten sofort, der Kniewert erst nach zwei Umdrehungen.
+    const values = angle === 'front' ? { left: m.left, right: m.right }
+      : { knee: m.knee, trunk: m.trunk ?? (p && F.bottomAngles(p).trunk), elbow: m.elbow ?? (p && F.bottomAngles(p).elbow) };
+    $('live-values').replaceChildren(...valueCards(values, chosen('style')));
+    const fps = frames.length / Math.max(1, now / 1000 - frames[0].t);
+    $('live-status').textContent = !lm ? 'Niemand erkannt. Ganzer Körper im Bild?'
+      : m.error ? 'Erkannt. Tritt gleichmäßig für den Kniewert.'
+        : m.warnings.includes('oblique') ? WARNINGS.oblique
+          : fps < 12 ? 'Live-Bild ist langsam: Kniewert nur grob. Die Aufnahme bleibt genau.' : 'Erkannt. Du kannst die Messung starten.';
+  }
+}
+function drawLive(canvas, lm, angle) {
+  const c = canvas.getContext('2d');
+  const { width: w, height: h } = canvas;
+  c.strokeStyle = 'rgba(255,255,255,.35)';
+  c.lineWidth = 1;
+  for (const f of [1 / 3, 2 / 3]) { c.strokeRect(-1, h * f, w + 2, 0); c.strokeRect(w * f, -1, 0, h + 2); }
+  if (!lm) return;
+  const chains = angle === 'front' ? [[lm[25], lm[27]], [lm[26], lm[28]]]
+    : [(({ wrist, elbow, shoulder, hip, knee, ankle }) => [wrist, elbow, shoulder, hip, knee, ankle])(F.sidePoints(lm, F.direction(lm)).bottom)];
+  c.strokeStyle = '#ffd400'; c.fillStyle = '#ffd400'; c.lineWidth = 3;
+  for (const chain of chains) {
+    c.beginPath();
+    chain.forEach((p) => c.lineTo(p.x, p.y));
+    c.stroke();
+    for (const p of chain) { c.beginPath(); c.arc(p.x, p.y, 5, 0, 7); c.fill(); }
+  }
+  if (angle === 'side') {
+    const [, , , hip, knee, ankle] = chains[0];
+    const text = `${Math.round(F.flexion(hip, knee, ankle))}°`;
+    c.font = 'bold 26px system-ui'; c.lineWidth = 5; c.strokeStyle = '#000';
+    c.strokeText(text, knee.x + 12, knee.y); c.fillText(text, knee.x + 12, knee.y);
+  }
+}
+function beep(times = 1) {
+  if (!audio) return;
+  for (let i = 0; i < times; i++) {
+    const o = audio.createOscillator();
+    o.frequency.value = 880;
+    o.connect(audio.destination);
+    o.start(audio.currentTime + i * 0.3);
+    o.stop(audio.currentTime + i * 0.3 + 0.15);
+  }
+}
+async function record() {
+  const id = liveId;
+  const angle = chosen('angle');
+  if (!window.MediaRecorder) { $('live-status').textContent = 'Aufnahme geht hier nicht. Bitte die Kamera-App nutzen.'; return; }
+  $('record').disabled = true;
+  $('flip').disabled = true;
+  audio ??= window.AudioContext ? new AudioContext() : null;
+  audio?.resume().catch(() => {});
+  for (let s = 15; s > 0; s--) {
+    $('countdown').textContent = s;
+    if (s <= 3) beep();
+    await wait(1000);
+    if (id !== liveId) return;
+  }
+  const chunks = [];
+  const fail = () => { if (id === liveId) { closeLive(); $('message').textContent = 'Die Aufnahme ist fehlgeschlagen. Bitte nutze die Kamera-App.'; } };
+  try {
+    const mimeType = ['video/mp4', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
+    recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 8e6 });
+    recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+    recording = true;
+    $('live').classList.add('recording');
+    $('live-status').textContent = 'Aufnahme läuft. Gleichmäßig weitertreten.';
+    recorder.start();
+  } catch { fail(); return; }
+  beep(2);
+  const active = recorder;
+  for (let s = 30; s > 0; s--) {
+    $('countdown').textContent = `● ${s}`;
+    await wait(1000);
+    if (id !== liveId) return;
+  }
+  const stopped = once(active, 'stop', 10000);
+  try { active.stop(); await stopped; } catch { fail(); return; }
+  if (id !== liveId) return;
+  beep(3);
+  const blob = new Blob(chunks, { type: active.mimeType });
+  closeLive();
+  if (!blob.size) { $('message').textContent = 'Die Aufnahme ist leer. Bitte nutze die Kamera-App.'; return; }
+  await analyze(blob, angle);
+}
+$('live-start').addEventListener('click', openLive);
+$('live-stop').addEventListener('click', closeLive);
+$('record').addEventListener('click', record);
+$('flip').addEventListener('click', () => { facing = facing === 'environment' ? 'user' : 'environment'; openLive(); });
+
+// ---------- Vorbereiten und Protokoll ----------
+const inseam = $('inseam');
+function renderStart() {
+  const value = F.startHeight(inseam.valueAsNumber);
+  const current = Number(store.setup.saddleHeight);
+  if (!inseam.value && !inseam.validity.badInput) { $('start-height').textContent = ''; return; }
+  if (!value) { $('start-height').textContent = 'Bitte einen Wert zwischen 60 und 105 cm eingeben.'; return; }
+  let text = `Startwert: ${value} mm von Mitte Tretlager bis Satteloberkante. Das ist nur eine Faustformel, am Ende zählt der gemessene Kniewinkel.`;
+  if (current && Math.abs(value - current) > 10) text += ` Du bist gerade ${Math.abs(Math.round(value - current))} mm ${value > current ? 'darunter' : 'darüber'}. Geh in Schritten von höchstens 10 mm und fahr dazwischen kurz.`;
+  $('start-height').textContent = text;
+}
+inseam.value = store.inseam ?? '';
+inseam.addEventListener('input', () => { store.inseam = inseam.value; save(); renderStart(); });
+renderStart();
+
+const SETUP = { saddleHeight: 'Sattelhöhe', setback: 'Sattel hinter Tretlager', tilt: 'Sattelneigung', barHeight: 'Lenkerhöhe', reach: 'Sattelspitze bis Lenker' };
+const COMPLAINTS = { knie: 'Knie', ruecken: 'Rücken/Nacken', haende: 'Hände', sitz: 'Sitzbereich' };
+for (const input of $('setup').elements) {
+  input.value = store.setup[input.name] ?? '';
+  input.addEventListener('input', () => {
+    store.setup[input.name] = input.value;
+    $('log-message').textContent = save() ? 'Gespeichert.' : 'Speichern nicht möglich (privater Modus?).';
+    renderStart();
+  });
+}
+$('setup').addEventListener('submit', (e) => e.preventDefault());
+function entryLines(e) {
+  const setup = Object.entries(SETUP).filter(([k]) => e.setup[k]).map(([k, label]) => `${label} ${e.setup[k]}${k === 'tilt' ? '°' : ' mm'}`);
+  const pains = [...e.complaints.map((c) => COMPLAINTS[c]), ...(e.severe ? ['Taubheit/starke Schmerzen'] : [])];
+  return [
+    `${new Date(e.date).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' })} – ${e.angle === 'side' ? 'Seite' : 'Von vorn'}${e.manual ? ' (Handmessung)' : ''}`,
+    Object.entries(e.m).map(([k, v]) => `${LABELS[k]} ${valueText(k, v)}`).join(', '),
+    `Maße: ${setup.join(', ') || 'keine eingetragen'}`,
+    `Beschwerden: ${pains.join(', ') || 'keine'}`,
+    `Empfehlung: ${e.advice}`,
+  ];
+}
+function renderLog() {
+  $('log-message').textContent = '';
+  $('entries').replaceChildren(...(store.entries.length ? store.entries.map((e) => {
+    const [head, ...rest] = entryLines(e);
+    return el('div', { className: 'card' }, el('strong', { textContent: head }), ...rest.map((textContent) => el('div', { textContent })));
+  }) : [el('p', { textContent: 'Noch keine Messungen.' })]));
+  $('share').disabled = !store.entries.length;
+}
+$('share').addEventListener('click', async () => {
+  const text = `BikeFit-Protokoll\n\n${store.entries.map((e) => entryLines(e).join('\n')).join('\n\n')}`;
+  try {
+    if (navigator.share) await navigator.share({ text });
+    else { await navigator.clipboard.writeText(text); $('log-message').textContent = 'In die Zwischenablage kopiert.'; }
+  } catch (error) {
+    if (error.name !== 'AbortError') $('log-message').textContent = 'Teilen hat nicht geklappt.';
+  }
+});
+$('new-baseline').addEventListener('click', () => {
+  store.baseline = false; store.knees = []; save();
+  $('log-message').textContent = 'Die nächsten zwei Seitenmessungen prüfen wieder den Aufbau.';
+});
+$('clear').addEventListener('click', () => {
+  if (!confirm('Alle Messungen und Maße löschen?')) return;
+  store = { setup: {}, entries: [], knees: [], baseline: false };
+  save();
+  for (const input of $('setup').elements) input.value = '';
+  inseam.value = '';
+  renderStart();
+  renderLog();
+});
+
+show(store.entries.length ? 'measure' : 'prepare');
+panel('choose');
