@@ -58,20 +58,36 @@
     </fieldset>
     <p id="round" role="status"></p>
     <button type="button" class="primary" id="live-start">Live-Kamera öffnen</button>
+    <button type="button" id="pair-start">iPhone als Kamera, hier am iPad ansehen</button>
     <label class="button">Video von der Kamera-App wählen<input id="file" type="file" accept="video/*" class="visually-hidden"></label>
     <p class="hint">Reserve, falls die Live-Kamera nicht läuft: 30 Sekunden mit der Kamera-App filmen und hier wählen. Keine Zeitlupe.</p>
   </div>
   <p id="message" role="alert"></p>
 
+  <div id="pair" hidden>
+    <h3>iPhone verbinden</h3>
+    <ol>
+      <li>Beide Geräte ins gleiche WLAN (kein Gastnetz).</li>
+      <li>Diesen Code mit der <strong>Kamera-App des iPhones</strong> scannen und den Link öffnen.</li>
+      <li>Auf dem iPhone „Kamera starten“ tippen. Dann den Code auf dem iPhone in die Kamera hier halten.</li>
+    </ol>
+    <div class="pairing"><canvas id="pair-code" role="img" aria-label="QR-Code für das iPhone"></canvas>
+      <video id="pair-camera" muted playsinline></video></div>
+    <p id="pair-status" role="status"></p>
+    <button type="button" id="pair-flip">Andere Kamera zum Scannen</button>
+    <button type="button" id="pair-stop">Abbrechen</button>
+  </div>
+
   <div id="live" hidden>
     <div class="stage"><video id="camera" muted playsinline></video><canvas id="live-canvas"></canvas>
       <p id="countdown" aria-live="assertive"></p></div>
     <div class="side"><div id="live-values" class="values"></div>
+    <p id="live-advice"></p>
     <p id="live-status" role="status"></p>
     <button type="button" class="primary" id="record">Messung starten</button>
     <button type="button" id="flip">Kamera wechseln</button>
     <button type="button" id="live-stop">Schließen</button></div>
-    <p class="hint">Live-Werte dienen der Orientierung. „Messung starten“ gibt dir 15 Sekunden zum Losfahren und nimmt dann 30 Sekunden auf. Währenddessen pausieren die Live-Werte, damit die Aufnahme nicht ruckelt. Handy nicht sperren.</p>
+    <p class="hint">Live-Werte dienen der Orientierung. „Messung starten“ gibt dir 15 Sekunden zum Losfahren und nimmt dann 30 Sekunden auf. Ohne iPad pausieren die Live-Werte währenddessen, damit die Aufnahme nicht ruckelt. Handy nicht sperren.</p>
   </div>
 
   <div id="busy" hidden>
@@ -124,6 +140,15 @@
   <button type="button" id="clear">Alles löschen</button>
   <p id="log-message" role="status"></p>
   <p class="hint">Safari kann gespeicherte Daten nach längerer Zeit löschen. Teile das Protokoll, wenn du es behalten willst.</p>
+</section>
+
+<section id="phone" hidden>
+  <h2>Dieses Handy ist die Kamera</h2>
+  <p id="phone-status" role="status">Tippe auf „Kamera starten“ und erlaube die Kamera. Nutze nur einen Code von deinem eigenen iPad.</p>
+  <button type="button" class="primary" id="phone-start">Kamera starten</button>
+  <canvas id="phone-code" role="img" aria-label="QR-Code für das iPad" hidden></canvas>
+  <div class="stage" id="phone-stage" hidden><video id="phone-camera" muted playsinline></video><p id="phone-count"></p></div>
+  <button type="button" id="phone-flip" hidden>Kamera wechseln</button>
 </section>
 </main>
 <footer><p>Kein medizinisches Gerät. Bei Schmerzen oder Taubheit nicht weiter verstellen und fachlichen Rat holen.</p></footer>

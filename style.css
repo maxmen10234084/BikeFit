@@ -54,8 +54,9 @@ progress { width: 100%; height: 20px; }
 table { width: 100%; border-collapse: collapse; } td, th { text-align: left; padding: 6px; border-bottom: 1px solid var(--line); }
 @media (min-width: 640px) { main, header, nav, footer { max-width: 900px; } }
 #live .values strong { font-size: 2.6rem; }
-/* Handy quer auf dem Stativ: Bild und Werte nebeneinander, vom Rad aus lesbar. */
-@media (orientation: landscape) and (max-height: 500px) {
+/* Handy quer oder iPad quer: Bild und Werte nebeneinander, vom Rad aus lesbar. */
+@media (orientation: landscape) and (max-height: 500px), (orientation: landscape) and (min-width: 1000px) {
+  body:has(#live:not([hidden])) main { max-width: none; }
   body:has(#live:not([hidden])) :is(header, nav, footer, h2) { display: none; }
   #live { display: grid; grid-template-columns: 3fr 2fr; gap: 0 12px; align-items: start; }
   #live .values { grid-template-columns: 1fr 1fr; margin: 4px 0; gap: 4px; }
@@ -69,4 +70,15 @@ table { width: 100%; border-collapse: collapse; } td, th { text-align: left; pad
   #live .hint { grid-column: 1 / -1; }
   #live #countdown { font-size: 30vmin; margin: auto; line-height: 1; }
   #live.recording #countdown { font-size: 2rem; margin: 0; }
+}
+.pairing { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; align-items: center; }
+.pairing canvas, .pairing video, #phone-code { width: 100%; max-width: 420px; margin: 0 auto; display: block; background: #fff; }
+#phone-count { position: absolute; inset: 8px 8px auto auto; margin: 0; font-size: 2.5rem; line-height: 1; font-weight: 700; color: #fff; text-shadow: 0 0 8px #000; }
+body:has(#phone:not([hidden])) nav { display: none; }
+#live-advice { font-weight: 600; }
+@media (orientation: landscape) and (min-width: 1000px) and (min-height: 501px) {
+  #live { padding-top: 16px; }
+  #live .values strong { font-size: 4.5rem; }
+  #live .values div, #live .values small, #live p { font-size: 1.1rem; }
+  #live button { min-height: 56px; }
 }

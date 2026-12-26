@@ -20,7 +20,7 @@ function save() {
 
 // ---------- Navigation ----------
 function show(view) {
-  if (view !== 'measure') closeLive();
+  if (view !== 'measure') { closeLive(); if (pairing) { stopPairing(); panel('choose'); } }
   for (const s of document.querySelectorAll('main > section')) s.hidden = s.id !== view;
   for (const b of document.querySelectorAll('nav button')) b.toggleAttribute('aria-current', b.dataset.view === view);
   if (view === 'log') renderLog();
@@ -29,7 +29,7 @@ function show(view) {
 }
 document.addEventListener('click', (e) => { const v = e.target.closest?.('[data-view]')?.dataset.view; if (v) show(v); });
 function panel(name) {
-  for (const id of ['choose', 'live', 'busy', 'check', 'result']) $(id).hidden = id !== name;
+  for (const id of ['choose', 'pair', 'live', 'busy', 'check', 'result']) $(id).hidden = id !== name;
 }
 function renderRound() {
   const front = chosen('angle') === 'front';
@@ -158,7 +158,10 @@ async function analyze(blob, angle) {
     });
   }
 }
-$('cancel').addEventListener('click', () => { cancelled = true; });
+$('cancel').addEventListener('click', () => {
+  cancelled = true;
+  if (remoteAngle) { closeLive(); panel('choose'); }
+});
 $('file').addEventListener('change', (e) => {
   const [file] = e.target.files;
   e.target.value = '';
@@ -435,16 +438,26 @@ let stream = null;
 let facing = 'environment';
 let liveId = 0; // jede neue Live-Sitzung macht alte Schleifen ungültig
 let recording = false;
-let recorder = null;
 let wakeLock = null;
 let audio = null;
+let link = null; // Verbindung zum iPhone, bleibt über mehrere Messungen offen
+let remoteAngle = null; // Ansicht der Aufnahme, auf deren Video wir vom iPhone warten
+
+const getCamera = (facingMode) => {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error('unsupported');
+  return navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
+};
+const stopCamera = (media) => media?.getTracks().forEach((t) => t.stop());
+const cameraError = (error, other) => (error.name === 'NotAllowedError'
+  ? 'Die Kamera ist nicht erlaubt. In Safari links in der Adresszeile auf das Seitenmenü tippen, dann Website-Einstellungen, Kamera, Erlauben. Danach erneut versuchen.'
+  : other);
+async function keepAwake() { return await navigator.wakeLock?.request('screen').catch(() => null) ?? null; }
 
 function closeLive() {
   liveId++;
   recording = false;
-  if (recorder && recorder.state !== 'inactive') recorder.stop();
-  recorder = null;
-  stream?.getTracks().forEach((t) => t.stop());
+  if (remoteAngle) { remoteAngle = null; link?.send({ cmd: 'cancel' }); }
+  if (stream !== link?.stream) stopCamera(stream);
   stream = null;
   camera.srcObject = null;
   wakeLock?.release().catch(() => {});
@@ -458,17 +471,20 @@ async function openLive() {
   const id = liveId;
   $('message').textContent = '';
   $('live-values').replaceChildren();
+  const last = store.entries[0];
+  $('live-advice').textContent = last ? `Zuletzt empfohlen: ${last.advice}` : '';
   $('live-start').disabled = true;
   try {
-    if (!navigator.mediaDevices?.getUserMedia) throw new Error('unsupported');
-    const media = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
-    if (id !== liveId) { media.getTracks().forEach((t) => t.stop()); return; }
+    const media = link?.stream ?? await getCamera(facing);
+    if (id !== liveId) { if (media !== link?.stream) stopCamera(media); return; }
     stream = media;
-    stream.getVideoTracks()[0].addEventListener('ended', () => {
-      if (id !== liveId) return;
-      closeLive();
-      $('message').textContent = 'Die Kamera wurde unterbrochen. Bitte öffne sie erneut.';
-    });
+    if (media !== link?.stream) {
+      stream.getVideoTracks()[0].addEventListener('ended', () => {
+        if (id !== liveId) return;
+        closeLive();
+        $('message').textContent = 'Die Kamera wurde unterbrochen. Bitte öffne sie erneut.';
+      });
+    }
     camera.srcObject = stream;
     panel('live');
     $('live').scrollIntoView();
@@ -478,14 +494,12 @@ async function openLive() {
   } catch (error) {
     if (id !== liveId) return;
     closeLive();
-    $('message').textContent = error.name === 'NotAllowedError'
-      ? 'Die Kamera ist nicht erlaubt. In Safari links in der Adresszeile auf das Seitenmenü tippen, dann Website-Einstellungen, Kamera, Erlauben. Oder nutze die Kamera-App.'
-      : 'Die Live-Kamera läuft hier nicht. Nimm das Video mit der Kamera-App auf und wähle es aus.';
+    $('message').textContent = cameraError(error, 'Die Live-Kamera läuft hier nicht. Nimm das Video mit der Kamera-App auf und wähle es aus.');
     return;
   } finally {
     $('live-start').disabled = false;
   }
-  wakeLock = await navigator.wakeLock?.request('screen').catch(() => null) ?? null;
+  wakeLock = await keepAwake();
   $('live-status').textContent = 'Erkennung wird geladen …';
   const detector = await getDetector();
   if (id !== liveId) return;
@@ -522,7 +536,7 @@ async function liveLoop(id, detector, angle) {
       : { knee: m.knee, trunk: m.trunk ?? (p && F.bottomAngles(p).trunk), elbow: m.elbow ?? (p && F.bottomAngles(p).elbow) };
     $('live-values').replaceChildren(...valueCards(values, chosen('style')));
     const fps = frames.length / Math.max(1, now / 1000 - frames[0].t);
-    $('live-status').textContent = !lm ? 'Niemand erkannt. Ganzer Körper im Bild?'
+    if (!remoteAngle) $('live-status').textContent = !lm ? 'Niemand erkannt. Ganzer Körper im Bild?'
       : m.error ? 'Erkannt. Tritt gleichmäßig für den Kniewert.'
         : m.warnings.includes('oblique') ? WARNINGS.oblique
           : fps < 12 ? 'Live-Bild ist langsam: Kniewert nur grob. Die Aufnahme bleibt genau.' : 'Erkannt. Du kannst die Messung starten.';
@@ -561,51 +575,280 @@ function beep(times = 1) {
     o.stop(audio.currentTime + i * 0.3 + 0.15);
   }
 }
+function wakeAudio() { // geht in Safari nur direkt nach einem Fingertipp
+  audio ??= window.AudioContext ? new AudioContext() : null;
+  audio?.resume().catch(() => {});
+}
+/** 15 s Countdown, 30 s Aufnahme. Liefert null nach Abbruch und wirft, wenn die Aufnahme scheitert. */
+async function capture(media, alive, tick) {
+  for (let s = 15; s > 0; s--) {
+    tick('countdown', s);
+    if (s <= 3) beep();
+    await wait(1000);
+    if (!alive()) return null;
+  }
+  const chunks = [];
+  const mimeType = ['video/mp4', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
+  const recorder = new MediaRecorder(media, { mimeType, videoBitsPerSecond: 8e6 });
+  recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+  recorder.start();
+  beep(2);
+  for (let s = 30; s > 0; s--) {
+    tick('recording', s);
+    await wait(1000);
+    if (!alive()) { if (recorder.state !== 'inactive') recorder.stop(); return null; }
+  }
+  const stopped = once(recorder, 'stop', 10000);
+  recorder.stop();
+  await stopped;
+  beep(3);
+  const blob = new Blob(chunks, { type: recorder.mimeType });
+  if (!blob.size) throw new Error('empty');
+  return blob;
+}
+function showTick(state, s) {
+  const running = state === 'recording';
+  $('live').classList.toggle('recording', running);
+  $('countdown').textContent = running ? `● ${s}` : s;
+  if (running && s === 30) $('live-status').textContent = 'Aufnahme läuft. Gleichmäßig weitertreten.';
+}
 async function record() {
   const id = liveId;
   const angle = chosen('angle');
-  if (!window.MediaRecorder) { $('live-status').textContent = 'Aufnahme geht hier nicht. Bitte die Kamera-App nutzen.'; return; }
   $('record').disabled = true;
   $('flip').disabled = true;
-  audio ??= window.AudioContext ? new AudioContext() : null;
-  audio?.resume().catch(() => {});
-  for (let s = 15; s > 0; s--) {
-    $('countdown').textContent = s;
-    if (s <= 3) beep();
-    await wait(1000);
-    if (id !== liveId) return;
-  }
-  const chunks = [];
-  const fail = () => { if (id === liveId) { closeLive(); $('message').textContent = 'Die Aufnahme ist fehlgeschlagen. Bitte nutze die Kamera-App.'; } };
+  if (link) { remoteAngle = angle; link.send({ cmd: 'record' }); return; }
+  wakeAudio();
+  let blob;
   try {
-    const mimeType = ['video/mp4', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
-    recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 8e6 });
-    recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
-    recording = true;
-    $('live').classList.add('recording');
-    $('live-status').textContent = 'Aufnahme läuft. Gleichmäßig weitertreten.';
-    recorder.start();
-  } catch { fail(); return; }
-  beep(2);
-  const active = recorder;
-  for (let s = 30; s > 0; s--) {
-    $('countdown').textContent = `● ${s}`;
-    await wait(1000);
+    // Die Erkennung pausiert, damit sie der Aufnahme keine Bilder kostet.
+    blob = await capture(stream, () => id === liveId, (state, s) => { recording = state === 'recording'; showTick(state, s); });
+  } catch (error) {
+    console.error(error);
     if (id !== liveId) return;
+    closeLive();
+    $('message').textContent = 'Die Aufnahme ist fehlgeschlagen. Bitte nutze die Kamera-App.';
+    return;
   }
-  const stopped = once(active, 'stop', 10000);
-  try { active.stop(); await stopped; } catch { fail(); return; }
-  if (id !== liveId) return;
-  beep(3);
-  const blob = new Blob(chunks, { type: active.mimeType });
+  if (!blob || id !== liveId) return;
   closeLive();
-  if (!blob.size) { $('message').textContent = 'Die Aufnahme ist leer. Bitte nutze die Kamera-App.'; return; }
   await analyze(blob, angle);
 }
 $('live-start').addEventListener('click', openLive);
 $('live-stop').addEventListener('click', closeLive);
 $('record').addEventListener('click', record);
-$('flip').addEventListener('click', () => { facing = facing === 'environment' ? 'user' : 'environment'; openLive(); });
+$('flip').addEventListener('click', () => {
+  if (link) { link.send({ cmd: 'flip' }); return; }
+  facing = facing === 'environment' ? 'user' : 'environment';
+  openLive();
+});
+
+// ---------- iPad: iPhone verbinden ----------
+let pairing = null; // { media, link }
+let scanFacing = 'user';
+function renderLink() {
+  $('live-start').textContent = link ? 'Live-Bild vom iPhone öffnen' : 'Live-Kamera öffnen';
+  $('pair-start').textContent = link ? 'iPhone trennen' : 'iPhone als Kamera, hier am iPad ansehen';
+}
+function stopPairing(keep) {
+  if (!pairing) return;
+  const { media, link: open } = pairing;
+  pairing = null;
+  stopCamera(media);
+  $('pair-camera').srcObject = null;
+  if (!keep) open?.close();
+}
+function linkLost() {
+  link = null;
+  const waiting = remoteAngle || !$('live').hidden;
+  remoteAngle = null;
+  if (waiting) {
+    closeLive();
+    panel('choose');
+    $('message').textContent = 'Die Verbindung zum iPhone ist abgebrochen. Bitte verbinde es neu und lass sein Display an.';
+  }
+  renderLink();
+}
+async function startPairing() {
+  stopPairing();
+  closeLive();
+  const own = pairing = { media: null, link: null };
+  const active = () => pairing === own;
+  $('message').textContent = '';
+  $('pair-status').textContent = 'Bitte die Kamera erlauben. Sie liest nur den Code vom iPhone.';
+  $('pair-code').width = 0;
+  panel('pair');
+  try {
+    const { openScreen, drawQr, scanQr } = await import('./link.js');
+    const media = await getCamera(scanFacing);
+    if (!active()) { stopCamera(media); return; }
+    own.media = media;
+    $('pair-camera').srcObject = media;
+    await $('pair-camera').play();
+    // Erst nach der Kamera-Freigabe nennt Safari die echte WLAN-Adresse; das verbindet zuverlässiger.
+    const opened = await openScreen({
+      stream: () => {
+        if (!active()) return;
+        link = opened;
+        stopPairing(true);
+        renderLink();
+        openLive();
+      },
+      message: remoteMessage,
+      progress: (p) => {
+        if (!remoteAngle) return;
+        if ($('busy').hidden) { panel('busy'); $('busy-text').textContent = 'Video kommt vom iPhone'; }
+        $('progress').value = p;
+      },
+      blob: (blob) => {
+        const angle = remoteAngle;
+        if (!angle) return;
+        remoteAngle = null;
+        closeLive();
+        analyze(blob, angle);
+      },
+      close: () => {
+        if (link === opened) linkLost();
+        else if (active()) { stopPairing(); panel('choose'); $('message').textContent = 'Die Verbindung kam nicht zustande. Bitte versuche es erneut.'; }
+      },
+    });
+    if (!active()) { opened.close(); return; }
+    own.link = opened;
+    await drawQr($('pair-code'), `${location.origin}${location.pathname}#k=${encodeURIComponent(opened.code)}`);
+    $('pair-status').textContent = 'Bereit. Scanne den Code mit dem iPhone.';
+    await scanQr($('pair-camera'), active, async (text) => {
+      const answer = await opened.accept(text);
+      if (answer === 'old') $('pair-status').textContent = 'Dieser Code ist veraltet. Scanne zuerst den Code hier neu mit dem iPhone.';
+      if (answer !== 'ok') return false;
+      $('pair-status').textContent = 'Code gelesen, Verbindung wird aufgebaut …';
+      setTimeout(() => {
+        if (active()) $('pair-status').textContent = 'Die Geräte finden sich nicht. Sind beide im gleichen WLAN, kein Gastnetz, VPN aus? Sonst „Abbrechen“ und neu versuchen, oder das Video per AirDrop schicken.';
+      }, 20000);
+      return true;
+    });
+  } catch (error) {
+    console.error(error);
+    if (!active()) return;
+    stopPairing();
+    panel('choose');
+    $('message').textContent = error.message === 'network' ? 'Kein WLAN gefunden. Bitte verbinde beide Geräte mit demselben WLAN.'
+      : cameraError(error, 'Das Verbinden klappt auf diesem Gerät nicht. Schick das Video per AirDrop und wähle es hier aus.');
+  }
+}
+function remoteMessage(m) {
+  if (m.state === 'countdown' || m.state === 'recording') { if (remoteAngle) showTick(m.state, m.s); return; }
+  const text = {
+    hidden: 'Das iPhone zeigt gerade etwas anderes oder ist gesperrt. Öffne dort wieder diese Seite.',
+    failed: 'Die Aufnahme auf dem iPhone ist fehlgeschlagen. Bitte versuche es noch einmal.',
+  }[m.state];
+  if (!text || (!remoteAngle && $('live').hidden)) return;
+  remoteAngle = null;
+  closeLive();
+  panel('choose');
+  $('message').textContent = text;
+}
+$('pair-start').addEventListener('click', () => { if (link) link.close(); else startPairing(); });
+$('pair-stop').addEventListener('click', () => { stopPairing(); panel('choose'); });
+$('pair-flip').addEventListener('click', () => { scanFacing = scanFacing === 'user' ? 'environment' : 'user'; startPairing(); });
+
+// ---------- iPhone: nur Kamera ----------
+let phone = null;
+let phoneFacing = 'environment';
+const phoneCode = () => { try { return decodeURIComponent(location.hash.match(/^#k=(.+)/)?.[1] ?? ''); } catch { return ''; } };
+function phoneReset(text) {
+  const old = phone;
+  phone = null;
+  stopCamera(old?.media);
+  old?.link?.close();
+  old?.lock?.release().catch(() => {});
+  for (const id of ['phone-code', 'phone-stage', 'phone-flip']) $(id).hidden = true;
+  $('phone-count').textContent = '';
+  $('phone-start').hidden = false;
+  if (text) $('phone-status').textContent = text;
+}
+async function startPhone() {
+  phoneReset();
+  const own = phone = { media: null, link: null, take: 0, busy: false };
+  const active = () => phone === own;
+  $('phone-start').hidden = true;
+  $('phone-status').textContent = 'Kamera wird gestartet …';
+  wakeAudio();
+  try {
+    const { openCamera, drawQr } = await import('./link.js');
+    const media = await getCamera(phoneFacing);
+    if (!active()) { stopCamera(media); return; }
+    own.media = media;
+    $('phone-camera').srcObject = media;
+    $('phone-camera').play().catch(() => {});
+    own.lock = await keepAwake();
+    const opened = await openCamera(phoneCode(), media, {
+      ready: (channel) => {
+        own.channel = channel;
+        $('phone-code').hidden = true;
+        $('phone-stage').hidden = false;
+        $('phone-flip').hidden = false;
+        $('phone-status').textContent = 'Verbunden. Stell das iPhone jetzt fest auf. Alles Weitere siehst du auf dem iPad. Display anlassen.';
+      },
+      message: (m) => phoneCommand(own, m),
+      close: () => { if (active()) phoneReset('Verbindung beendet. Zum Neuverbinden am iPad „iPhone als Kamera“ tippen und den neuen Code scannen.'); },
+    });
+    if (!active()) { opened.close(); return; }
+    own.link = opened;
+    await drawQr($('phone-code'), opened.code);
+    if (own.channel) return;
+    $('phone-code').hidden = false;
+    $('phone-status').textContent = 'Halte diesen Code vor die Kamera des iPads.';
+  } catch (error) {
+    console.error(error);
+    if (!active()) return;
+    phoneReset(error.message === 'code' ? 'Dieser Code ist ungültig. Bitte scanne den Code am iPad erneut.'
+      : error.message === 'network' ? 'Kein WLAN gefunden. Bitte verbinde beide Geräte mit demselben WLAN.'
+        : cameraError(error, 'Die Kamera läuft hier nicht. Filme mit der Kamera-App und schick das Video per AirDrop ans iPad.'));
+  }
+}
+async function phoneCommand(own, { cmd }) {
+  if (cmd === 'cancel') { own.take++; own.busy = false; $('phone-count').textContent = ''; }
+  if (cmd === 'flip') flipPhone(own);
+  if (cmd !== 'record' || own.busy) return;
+  const take = ++own.take;
+  const alive = () => phone === own && own.take === take;
+  own.busy = true;
+  try {
+    const blob = await capture(own.media, alive, (state, s) => {
+      $('phone-count').textContent = state === 'recording' ? `● ${s}` : s;
+      own.channel.send({ state, s });
+    });
+    if (blob && alive()) { $('phone-count').textContent = '…'; await own.channel.sendBlob(blob, alive); }
+  } catch (error) {
+    console.error(error);
+    if (alive()) own.channel.send({ state: 'failed' });
+  }
+  if (alive()) { own.busy = false; $('phone-count').textContent = ''; }
+}
+async function flipPhone(own) {
+  if (own.busy || !own.channel) return;
+  own.busy = true;
+  const next = phoneFacing === 'environment' ? 'user' : 'environment';
+  try {
+    stopCamera(own.media); // iOS öffnet nur eine Kamera gleichzeitig
+    own.media = await getCamera(next);
+    phoneFacing = next;
+    if (phone !== own) { stopCamera(own.media); return; }
+    $('phone-camera').srcObject = own.media;
+    $('phone-camera').play().catch(() => {});
+    await own.link.replaceTrack(own.media.getVideoTracks()[0]);
+    own.busy = false;
+  } catch (error) {
+    phoneReset(cameraError(error, 'Der Kamerawechsel hat nicht geklappt. Bitte verbinde neu.'));
+  }
+}
+$('phone-start').addEventListener('click', startPhone);
+$('phone-flip').addEventListener('click', () => phone && flipPhone(phone));
+document.addEventListener('visibilitychange', async () => {
+  if (!phone?.channel) return;
+  if (document.hidden) { phone.take++; phone.busy = false; $('phone-count').textContent = ''; phone.channel.send({ state: 'hidden' }); } else phone.lock = await keepAwake();
+});
+addEventListener('hashchange', () => { if (phoneCode()) { phoneReset('Neuer Code. Tippe auf „Kamera starten“.'); show('phone'); } });
 
 // ---------- Vorbereiten und Protokoll ----------
 const inseam = $('inseam');
@@ -675,5 +918,5 @@ $('clear').addEventListener('click', () => {
   renderLog();
 });
 
-show(store.entries.length ? 'measure' : 'prepare');
+show(phoneCode() ? 'phone' : store.entries.length ? 'measure' : 'prepare');
 panel('choose');
