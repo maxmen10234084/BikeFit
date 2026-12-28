@@ -436,6 +436,7 @@ $('discard').addEventListener('click', restart);
 const camera = $('camera');
 let stream = null;
 let facing = 'environment';
+let wide = false;
 let liveId = 0; // jede neue Live-Sitzung macht alte Schleifen ungültig
 let recording = false;
 let wakeLock = null;
@@ -443,10 +444,31 @@ let audio = null;
 let link = null; // Verbindung zum iPhone, bleibt über mehrere Messungen offen
 let remoteAngle = null; // Ansicht der Aufnahme, auf deren Video wir vom iPhone warten
 
-const getCamera = (facingMode) => {
+/** wide: Ultraweitwinkel der Rückkamera. media.wide sagt, ob das Gerät eines hat. */
+async function getCamera(facingMode, wide = false) {
   if (!navigator.mediaDevices?.getUserMedia) throw new Error('unsupported');
-  return navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
-};
+  const open = (which) => navigator.mediaDevices.getUserMedia({ audio: false, video: { ...which, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
+  const media = await open({ facingMode });
+  if (!wide) return media;
+  // Die Namen der Kameras gibt es erst nach der Freigabe. Safari führt das Ultraweitwinkel als eigene Kamera.
+  const ultra = (await navigator.mediaDevices.enumerateDevices())
+    .find((d) => d.kind === 'videoinput' && /ultra/i.test(d.label) && !/front|vorder/i.test(d.label));
+  if (ultra) {
+    stopCamera(media); // iOS öffnet nur eine Kamera gleichzeitig
+    try {
+      return Object.assign(await open({ deviceId: { exact: ultra.deviceId } }), { wide: true });
+    } catch (error) {
+      console.error(error);
+      return open({ facingMode });
+    }
+  }
+  const [track] = media.getVideoTracks();
+  const min = track.getCapabilities?.().zoom?.min;
+  if (min < track.getSettings().zoom) media.wide = await track.applyConstraints({ advanced: [{ zoom: min }] }).then(() => true, () => false);
+  return media;
+}
+/** state: true = Weitwinkel an, false = aus, null = nicht vorhanden */
+const zoomLabel = (state) => (state === null ? 'Rauszoomen geht mit dieser Kamera nicht' : state ? 'Normal (1×)' : 'Rauszoomen (0,5×)');
 const stopCamera = (media) => media?.getTracks().forEach((t) => t.stop());
 const cameraError = (error, other) => (error.name === 'NotAllowedError'
   ? 'Die Kamera ist nicht erlaubt. In Safari links in der Adresszeile auf das Seitenmenü tippen, dann Website-Einstellungen, Kamera, Erlauben. Danach erneut versuchen.'
@@ -475,9 +497,10 @@ async function openLive() {
   $('live-advice').textContent = last ? `Zuletzt empfohlen: ${last.advice}` : '';
   $('live-start').disabled = true;
   try {
-    const media = link?.stream ?? await getCamera(facing);
+    const media = link?.stream ?? await getCamera(facing, wide);
     if (id !== liveId) { if (media !== link?.stream) stopCamera(media); return; }
     stream = media;
+    if (!link) { $('zoom').textContent = zoomLabel(wide && !media.wide ? null : wide); wide = !!media.wide; }
     if (media !== link?.stream) {
       stream.getVideoTracks()[0].addEventListener('ended', () => {
         if (id !== liveId) return;
@@ -490,6 +513,7 @@ async function openLive() {
     $('live').scrollIntoView();
     $('record').disabled = false;
     $('flip').disabled = false;
+    $('zoom').disabled = false;
     await camera.play();
   } catch (error) {
     if (id !== liveId) return;
@@ -617,6 +641,7 @@ async function record() {
   const angle = chosen('angle');
   $('record').disabled = true;
   $('flip').disabled = true;
+  $('zoom').disabled = true;
   if (link) { remoteAngle = angle; link.send({ cmd: 'record' }); return; }
   wakeAudio();
   let blob;
@@ -640,6 +665,13 @@ $('record').addEventListener('click', record);
 $('flip').addEventListener('click', () => {
   if (link) { link.send({ cmd: 'flip' }); return; }
   facing = facing === 'environment' ? 'user' : 'environment';
+  wide = false;
+  openLive();
+});
+$('zoom').addEventListener('click', () => {
+  if (link) { link.send({ cmd: 'zoom' }); return; }
+  wide = !wide;
+  if (wide) facing = 'environment';
   openLive();
 });
 
@@ -736,6 +768,7 @@ async function startPairing() {
   }
 }
 function remoteMessage(m) {
+  if ('zoom' in m) { $('zoom').textContent = zoomLabel(m.zoom); return; }
   if (m.state === 'countdown' || m.state === 'recording') { if (remoteAngle) showTick(m.state, m.s); return; }
   const text = {
     hidden: 'Das iPhone zeigt gerade etwas anderes oder ist gesperrt. Öffne dort wieder diese Seite.',
@@ -754,6 +787,7 @@ $('pair-flip').addEventListener('click', () => { scanFacing = scanFacing === 'us
 // ---------- iPhone: nur Kamera ----------
 let phone = null;
 let phoneFacing = 'environment';
+let phoneWide = false;
 const phoneCode = () => { try { return decodeURIComponent(location.hash.match(/^#k=(.+)/)?.[1] ?? ''); } catch { return ''; } };
 function phoneReset(text) {
   const old = phone;
@@ -761,7 +795,7 @@ function phoneReset(text) {
   stopCamera(old?.media);
   old?.link?.close();
   old?.lock?.release().catch(() => {});
-  for (const id of ['phone-code', 'phone-stage', 'phone-flip']) $(id).hidden = true;
+  for (const id of ['phone-code', 'phone-stage', 'phone-flip', 'phone-zoom']) $(id).hidden = true;
   $('phone-count').textContent = '';
   $('phone-start').hidden = false;
   if (text) $('phone-status').textContent = text;
@@ -775,7 +809,7 @@ async function startPhone() {
   wakeAudio();
   try {
     const { openCamera, drawQr } = await import('./link.js');
-    const media = await getCamera(phoneFacing);
+    const media = await getCamera(phoneFacing, phoneWide);
     if (!active()) { stopCamera(media); return; }
     own.media = media;
     $('phone-camera').srcObject = media;
@@ -787,6 +821,8 @@ async function startPhone() {
         $('phone-code').hidden = true;
         $('phone-stage').hidden = false;
         $('phone-flip').hidden = false;
+        $('phone-zoom').hidden = false;
+        showPhoneZoom(own, phoneWide);
         $('phone-status').textContent = 'Verbunden. Stell das iPhone jetzt fest auf. Alles Weitere siehst du auf dem iPad. Display anlassen.';
       },
       message: (m) => phoneCommand(own, m),
@@ -809,6 +845,7 @@ async function startPhone() {
 async function phoneCommand(own, { cmd }) {
   if (cmd === 'cancel') { own.take++; own.busy = false; $('phone-count').textContent = ''; }
   if (cmd === 'flip') flipPhone(own);
+  if (cmd === 'zoom') zoomPhone(own);
   if (cmd !== 'record' || own.busy) return;
   const take = ++own.take;
   const alive = () => phone === own && own.take === take;
@@ -825,18 +862,25 @@ async function phoneCommand(own, { cmd }) {
   }
   if (alive()) { own.busy = false; $('phone-count').textContent = ''; }
 }
-async function flipPhone(own) {
+function showPhoneZoom(own, state) {
+  $('phone-zoom').textContent = zoomLabel(state);
+  own.channel.send({ zoom: state });
+}
+const flipPhone = (own) => switchPhone(own, phoneFacing === 'environment' ? 'user' : 'environment', false);
+const zoomPhone = (own) => switchPhone(own, phoneWide ? phoneFacing : 'environment', !phoneWide);
+async function switchPhone(own, next, nextWide) {
   if (own.busy || !own.channel) return;
   own.busy = true;
-  const next = phoneFacing === 'environment' ? 'user' : 'environment';
   try {
     stopCamera(own.media); // iOS öffnet nur eine Kamera gleichzeitig
-    own.media = await getCamera(next);
+    own.media = await getCamera(next, nextWide);
     phoneFacing = next;
+    phoneWide = !!own.media.wide;
     if (phone !== own) { stopCamera(own.media); return; }
     $('phone-camera').srcObject = own.media;
     $('phone-camera').play().catch(() => {});
     await own.link.replaceTrack(own.media.getVideoTracks()[0]);
+    showPhoneZoom(own, nextWide && !phoneWide ? null : phoneWide);
     own.busy = false;
   } catch (error) {
     phoneReset(cameraError(error, 'Der Kamerawechsel hat nicht geklappt. Bitte verbinde neu.'));
@@ -844,6 +888,7 @@ async function flipPhone(own) {
 }
 $('phone-start').addEventListener('click', startPhone);
 $('phone-flip').addEventListener('click', () => phone && flipPhone(phone));
+$('phone-zoom').addEventListener('click', () => phone && zoomPhone(phone));
 document.addEventListener('visibilitychange', async () => {
   if (!phone?.channel) return;
   if (document.hidden) { phone.take++; phone.busy = false; $('phone-count').textContent = ''; phone.channel.send({ state: 'hidden' }); } else phone.lock = await keepAwake();
