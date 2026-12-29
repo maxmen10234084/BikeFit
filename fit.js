@@ -165,6 +165,12 @@ export function analyzeFront(frames, minCycles = MIN_CYCLES) {
 /** Startwert Tretlagermitte bis Satteloberkante (Faustformel), Schrittlänge in cm, Ergebnis in mm. */
 export const startHeight = (inseamCm) => (inseamCm >= 60 && inseamCm <= 105 ? Math.round(inseamCm * 8.83) : null);
 
+/** Schräglage des Handys in Grad aus der Schwerkraft, egal ob hoch oder quer: roll = seitlich gekippt, pitch = nach vorn/hinten. */
+export const tilt = ({ x, y, z }) => ({
+  roll: deg(Math.atan2(Math.min(Math.abs(x), Math.abs(y)), Math.max(Math.abs(x), Math.abs(y)))),
+  pitch: deg(Math.atan2(Math.abs(z), Math.hypot(x, y))),
+});
+
 /** Zwei Messungen ohne Umbau dazwischen müssen auf 3° übereinstimmen. */
 export function repeatState(knees) {
   if (knees.length < 2) return 'again';
@@ -182,15 +188,18 @@ export function recommendSide(m, { style = 'komfort', complaints = [], severe = 
   const off = Math.max(KNEE[0] - m.knee, m.knee - KNEE[1]);
   if (off > 0) {
     const up = m.knee > KNEE[1];
+    const step = off > 6 ? 10 : 5;
     return {
+      change: { saddleHeight: up ? step : -step },
       id: up ? 'saddle-up' : 'saddle-down', evidence: GOOD,
-      title: `Sattel ${off > 6 ? 10 : 5} mm ${up ? 'höher' : 'tiefer'}`,
+      title: `Sattel ${step} mm ${up ? 'höher' : 'tiefer'}`,
       why: up ? 'Dein Knie ist unten noch zu stark gebeugt.' : 'Dein Bein ist unten zu gestreckt.',
     };
   }
   if (Math.abs(m.kops) > KOPS && !(m.kops > 0 && has('ruecken'))) {
     const back = m.kops > 0;
     return {
+      change: { setback: back ? 5 : -5 },
       id: back ? 'saddle-back' : 'saddle-forward', evidence: 'Nur Startwert, nicht wissenschaftlich gesichert',
       title: `Sattel 5 mm nach ${back ? 'hinten' : 'vorn'}`,
       why: `Dein Knie steht deutlich ${back ? 'vor' : 'hinter'} der Pedalachse. Danach prüft die App die Sattelhöhe erneut.`,

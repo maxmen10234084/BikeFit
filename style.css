@@ -75,7 +75,7 @@ table { width: 100%; border-collapse: collapse; } td, th { text-align: left; pad
 .pairing canvas, .pairing video, #phone-code { width: 100%; max-width: 420px; margin: 0 auto; display: block; background: #fff; }
 #phone-count { position: absolute; inset: 8px 8px auto auto; margin: 0; font-size: 2.5rem; line-height: 1; font-weight: 700; color: #fff; text-shadow: 0 0 8px #000; }
 body:has(#phone:not([hidden])) nav { display: none; }
-#live-advice { font-weight: 600; }
+#live-advice, #live-level, #phone-level { font-weight: 600; }
 @media (orientation: landscape) and (min-width: 1000px) and (min-height: 501px) {
   #live { padding-top: 16px; }
   #live .values strong { font-size: 4.5rem; }

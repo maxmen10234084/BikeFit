@@ -38,6 +38,7 @@
     <li>Handy quer, auf Hüfthöhe, etwa 3 m entfernt, genau seitlich und gerade. Es muss fest stehen.</li>
     <li>Ganzer Körper und beide Räder im Bild, gutes Licht, keine zweite Person.</li>
     <li>Enge Kleidung und Radschuhe. Ein Aufkleber auf dem seitlichen Hüftknochen hilft beim Prüfen.</li>
+    <li>Stromsparmodus ausschalten, Akku laden. Er bremst Kamera und Analyse.</li>
     <li>5 Minuten einfahren. Dann locker treten, Hände an den Bremsgriffen.</li>
   </ul>
   <h3>Aufbau für die Frontansicht</h3>
@@ -60,6 +61,7 @@
     <button type="button" class="primary" id="live-start">Live-Kamera öffnen</button>
     <button type="button" id="pair-start">iPhone als Kamera, hier am iPad ansehen</button>
     <label class="button">Video von der Kamera-App wählen<input id="file" type="file" accept="video/*" class="visually-hidden"></label>
+    <button type="button" id="again" hidden>Letztes Video noch einmal auswerten</button>
     <p class="hint">Reserve, falls die Live-Kamera nicht läuft: 30 Sekunden mit der Kamera-App filmen und hier wählen. Keine Zeitlupe.</p>
   </div>
   <p id="message" role="alert"></p>
@@ -83,6 +85,7 @@
       <p id="countdown" aria-live="assertive"></p></div>
     <div class="side"><div id="live-values" class="values"></div>
     <p id="live-advice"></p>
+    <p id="live-level"></p>
     <p id="live-status" role="status"></p>
     <button type="button" class="primary" id="record">Messung starten</button>
     <button type="button" id="zoom">Rauszoomen (0,5×)</button>
@@ -149,6 +152,7 @@
   <button type="button" class="primary" id="phone-start">Kamera starten</button>
   <canvas id="phone-code" role="img" aria-label="QR-Code für das iPad" hidden></canvas>
   <div class="stage" id="phone-stage" hidden><video id="phone-camera" muted playsinline></video><p id="phone-count"></p></div>
+  <p id="phone-level"></p>
   <button type="button" id="phone-zoom" hidden>Rauszoomen (0,5×)</button>
   <button type="button" id="phone-flip" hidden>Kamera wechseln</button>
 </section>

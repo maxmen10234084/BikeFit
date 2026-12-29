@@ -24,7 +24,7 @@ function show(view) {
   for (const s of document.querySelectorAll('main > section')) s.hidden = s.id !== view;
   for (const b of document.querySelectorAll('nav button')) b.toggleAttribute('aria-current', b.dataset.view === view);
   if (view === 'log') renderLog();
-  if (view === 'measure') renderRound();
+  if (view === 'measure') { renderRound(); getDetector(); } // schon laden, während du aufbaust
   scrollTo(0, 0);
 }
 document.addEventListener('click', (e) => { const v = e.target.closest?.('[data-view]')?.dataset.view; if (v) show(v); });
@@ -38,6 +38,23 @@ function renderRound() {
       : 'Zum Start misst du zweimal, ohne etwas zu verstellen. So sehen wir, ob der Aufbau zuverlässig ist.';
 }
 document.querySelectorAll('input[name=angle]').forEach((i) => i.addEventListener('change', renderRound));
+document.querySelectorAll('input[name=style]').forEach((i) => {
+  i.checked = i.value === (store.style ?? 'komfort');
+  i.addEventListener('change', () => { store.style = i.value; save(); });
+});
+
+// ---------- Display wach halten ----------
+let wakeLock = null;
+async function keepAwake() {
+  if (document.hidden || (wakeLock && !wakeLock.released) || ($('measure').hidden && $('phone').hidden)) return;
+  wakeLock = await navigator.wakeLock?.request('screen').catch(() => null) ?? null;
+}
+document.addEventListener('click', keepAwake);
+document.addEventListener('visibilitychange', keepAwake); // iOS beendet die Sperre beim Verlassen der Seite
+const visible = () => new Promise((resolve) => {
+  if (!document.hidden) { resolve(); return; }
+  document.addEventListener('visibilitychange', resolve, { once: true });
+});
 
 // ---------- Erkennung ----------
 let detectorPromise;
@@ -92,12 +109,16 @@ async function openClip(blob) {
   }
   if (!clip.videoWidth || !Number.isFinite(clip.duration)) throw new Error('video');
 }
+async function seekTo(t) {
+  const ready = once(clip, 'seeked', 8000);
+  clip.currentTime = t;
+  await ready;
+}
 async function drawAt(t, canvas) {
+  await visible(); // im Hintergrund liefert Safari keine Bilder
   t = Math.min(Math.max(0, t), Math.max(0, clip.duration - 0.05));
   if (Math.abs(clip.currentTime - t) > 0.001 || clip.seeking) {
-    const ready = once(clip, 'seeked', 8000);
-    clip.currentTime = t;
-    await ready;
+    await seekTo(t).catch(() => seekTo(t));
   }
   const scale = Math.min(1, 1280 / Math.max(clip.videoWidth, clip.videoHeight));
   canvas.width = Math.round(clip.videoWidth * scale);
@@ -116,7 +137,10 @@ const WARNINGS = {
 };
 const MANUAL = ' Du kannst neu filmen oder unten von Hand messen: Bild suchen und Punkte selbst setzen.';
 
+let lastVideo = null;
 async function analyze(blob, angle) {
+  lastVideo = blob;
+  $('again').hidden = false;
   $('message').textContent = '';
   cancelled = false;
   panel('busy');
@@ -126,27 +150,34 @@ async function analyze(blob, angle) {
     await openClip(blob);
   } catch {
     panel('choose');
-    $('message').textContent = 'Dieses Video lässt sich nicht öffnen. Bitte neu aufnehmen oder ein anderes wählen.';
+    $('message').textContent = 'Dieses Video lässt sich nicht öffnen. Schalte den Stromsparmodus aus und tippe auf „Letztes Video noch einmal auswerten“. Hilft das nicht, nimm neu auf.';
     return;
   }
   try {
     const detector = await getDetector();
     let result = { error: 'model' };
     if (detector) {
-      const length = Math.min(10, clip.duration);
-      const start = (clip.duration - length) / 2;
-      const count = Math.floor(length * 30);
-      const frames = [];
+      const run = angle === 'side' ? F.analyzeSide : F.analyzeFront;
+      const start = Math.max(0, clip.duration / 2 - 5);
+      const count = Math.floor(Math.min(20, clip.duration - start) * 30);
+      const enough = 180; // 6 s reichen meist; sonst weitersuchen, bis 10 s am Stück brauchbar sind
+      let frames = [];
       for (let i = 0; i < count; i++) {
         if (cancelled) { panel('choose'); return; }
         const t = start + i / 30;
         await drawAt(t, picture);
         frames.push({ t, lm: detect(detector, picture) });
-        $('progress').value = (i + 1) / count;
-        $('busy-text').textContent = `Analyse läuft: ${Math.round(((i + 1) / count) * 100)} %`;
+        const total = i < enough ? Math.min(enough, count) : count;
+        $('progress').value = (i + 1) / total;
+        $('busy-text').textContent = i < enough ? `Analyse läuft: ${Math.round(((i + 1) / total) * 100)} %` : 'Noch nicht eindeutig, ich prüfe mehr vom Video';
+        if (i + 1 >= enough && (i + 1) % 30 === 0) {
+          frames = frames.slice(-300);
+          result = run(frames, 6);
+          if (!result.error) break;
+        }
         if (i % 5 === 0) await wait(0); // Abbrechen muss ankommen
       }
-      result = angle === 'side' ? F.analyzeSide(frames) : F.analyzeFront(frames);
+      if (result.error) result = run(frames);
     }
     if (cancelled) { panel('choose'); return; }
     await openCheck(result, angle, detector);
@@ -158,6 +189,7 @@ async function analyze(blob, angle) {
     });
   }
 }
+$('again').addEventListener('click', () => analyze(lastVideo, chosen('angle')));
 $('cancel').addEventListener('click', () => {
   cancelled = true;
   if (remoteAngle) { closeLive(); panel('choose'); }
@@ -409,7 +441,15 @@ $('evaluate').addEventListener('click', () => {
   advice.replaceChildren(el('h3', { textContent: rec.title }), el('p', { textContent: rec.why }));
   if (rec.evidence) advice.append(el('p', { className: 'hint', textContent: `Grundlage: ${rec.evidence}.` }));
   if (manual) advice.append(el('p', { className: 'hint', textContent: 'Handmessung an einem Einzelbild, daher ungenauer.' }));
-  if (rec.id.startsWith('saddle') || rec.id.startsWith('bar')) advice.append(el('p', { textContent: 'Nur diese eine Sache ändern, neue Maße eintragen, neu messen. Mindesteinstecktiefe und Drehmoment beachten.' }));
+  if (rec.id.startsWith('saddle') || rec.id.startsWith('bar')) advice.append(el('p', { textContent: `Nur diese eine Sache ändern, dann neu messen. ${rec.change ? '„Erledigt“ passt dein eingetragenes Maß an.' : 'Neues Maß im Protokoll eintragen.'} Mindesteinstecktiefe und Drehmoment beachten.` }));
+  if (rec.change) {
+    advice.append(el('button', { type: 'button', className: 'primary', textContent: 'Erledigt – neu messen', onclick: () => {
+      for (const [key, mm] of Object.entries(rec.change)) if (store.setup[key]) store.setup[key] = String(Number(store.setup[key]) + mm);
+      save();
+      fillSetup();
+      restart();
+    } }));
+  }
   if (rec.id !== 'stop') for (const tip of F.complaintTips(complaints)) advice.append(el('p', { textContent: tip }));
   if (!stored) advice.append(el('p', { className: 'bad', textContent: 'Speichern nicht möglich (privater Modus?). Notiere dir die Werte.' }));
   $('result-values').replaceChildren(...valueCards(m, style));
@@ -439,7 +479,6 @@ let facing = 'environment';
 let wide = false;
 let liveId = 0; // jede neue Live-Sitzung macht alte Schleifen ungültig
 let recording = false;
-let wakeLock = null;
 let audio = null;
 let link = null; // Verbindung zum iPhone, bleibt über mehrere Messungen offen
 let remoteAngle = null; // Ansicht der Aufnahme, auf deren Video wir vom iPhone warten
@@ -473,7 +512,27 @@ const stopCamera = (media) => media?.getTracks().forEach((t) => t.stop());
 const cameraError = (error, other) => (error.name === 'NotAllowedError'
   ? 'Die Kamera ist nicht erlaubt. In Safari links in der Adresszeile auf das Seitenmenü tippen, dann Website-Einstellungen, Kamera, Erlauben. Danach erneut versuchen.'
   : other);
-async function keepAwake() { return await navigator.wakeLock?.request('screen').catch(() => null) ?? null; }
+
+let level = null;
+/** Wasserwaage; iOS fragt nur direkt nach einem Fingertipp um Erlaubnis. Ohne Erlaubnis bleibt sie aus. */
+async function startLevel() {
+  if (level) return;
+  try {
+    if (await window.DeviceMotionEvent?.requestPermission?.() === 'denied') return;
+  } catch { return; }
+  if (level) return;
+  level = { roll: 0, pitch: 0, text: '' };
+  addEventListener('devicemotion', ({ accelerationIncludingGravity: g }) => {
+    if (g?.x == null) return;
+    const now = F.tilt(g);
+    for (const k of ['roll', 'pitch']) level[k] = level.text ? level[k] * 0.9 + now[k] * 0.1 : now[k];
+    level.text = level.roll >= 2 ? `✗ Handy ist ${num(level.roll)}° seitlich gekippt` : level.pitch >= 4 ? `✗ Handy ist ${num(level.pitch)}° nach vorn oder hinten geneigt` : '✓ Handy steht gerade';
+  });
+}
+setInterval(() => {
+  if (!level?.text) return;
+  if (phone?.channel) { $('phone-level').textContent = level.text; phone.channel.send({ level: level.text }); } else if (!link) $('live-level').textContent = level.text;
+}, 500);
 
 function closeLive() {
   liveId++;
@@ -482,8 +541,6 @@ function closeLive() {
   if (stream !== link?.stream) stopCamera(stream);
   stream = null;
   camera.srcObject = null;
-  wakeLock?.release().catch(() => {});
-  wakeLock = null;
   $('live').classList.remove('recording');
   $('countdown').textContent = '';
   if (!$('live').hidden) { panel('choose'); renderRound(); }
@@ -523,7 +580,6 @@ async function openLive() {
   } finally {
     $('live-start').disabled = false;
   }
-  wakeLock = await keepAwake();
   $('live-status').textContent = 'Erkennung wird geladen …';
   const detector = await getDetector();
   if (id !== liveId) return;
@@ -659,7 +715,7 @@ async function record() {
   closeLive();
   await analyze(blob, angle);
 }
-$('live-start').addEventListener('click', openLive);
+$('live-start').addEventListener('click', async () => { if (!link) await startLevel(); openLive(); });
 $('live-stop').addEventListener('click', closeLive);
 $('record').addEventListener('click', record);
 $('flip').addEventListener('click', () => {
@@ -692,6 +748,7 @@ function stopPairing(keep) {
 }
 function linkLost() {
   link = null;
+  $('live-level').textContent = '';
   const waiting = remoteAngle || !$('live').hidden;
   remoteAngle = null;
   if (waiting) {
@@ -768,6 +825,7 @@ async function startPairing() {
   }
 }
 function remoteMessage(m) {
+  if (m.level) { $('live-level').textContent = m.level; return; }
   if ('zoom' in m) { $('zoom').textContent = zoomLabel(m.zoom); return; }
   if (m.state === 'countdown' || m.state === 'recording') { if (remoteAngle) showTick(m.state, m.s); return; }
   const text = {
@@ -794,9 +852,9 @@ function phoneReset(text) {
   phone = null;
   stopCamera(old?.media);
   old?.link?.close();
-  old?.lock?.release().catch(() => {});
   for (const id of ['phone-code', 'phone-stage', 'phone-flip', 'phone-zoom']) $(id).hidden = true;
   $('phone-count').textContent = '';
+  $('phone-level').textContent = '';
   $('phone-start').hidden = false;
   if (text) $('phone-status').textContent = text;
 }
@@ -807,6 +865,8 @@ async function startPhone() {
   $('phone-start').hidden = true;
   $('phone-status').textContent = 'Kamera wird gestartet …';
   wakeAudio();
+  await startLevel();
+  if (!active()) return;
   try {
     const { openCamera, drawQr } = await import('./link.js');
     const media = await getCamera(phoneFacing, phoneWide);
@@ -814,7 +874,6 @@ async function startPhone() {
     own.media = media;
     $('phone-camera').srcObject = media;
     $('phone-camera').play().catch(() => {});
-    own.lock = await keepAwake();
     const opened = await openCamera(phoneCode(), media, {
       ready: (channel) => {
         own.channel = channel;
@@ -889,9 +948,9 @@ async function switchPhone(own, next, nextWide) {
 $('phone-start').addEventListener('click', startPhone);
 $('phone-flip').addEventListener('click', () => phone && flipPhone(phone));
 $('phone-zoom').addEventListener('click', () => phone && zoomPhone(phone));
-document.addEventListener('visibilitychange', async () => {
+document.addEventListener('visibilitychange', () => {
   if (!phone?.channel) return;
-  if (document.hidden) { phone.take++; phone.busy = false; $('phone-count').textContent = ''; phone.channel.send({ state: 'hidden' }); } else phone.lock = await keepAwake();
+  if (document.hidden) { phone.take++; phone.busy = false; $('phone-count').textContent = ''; phone.channel.send({ state: 'hidden' }); }
 });
 addEventListener('hashchange', () => { if (phoneCode()) { phoneReset('Neuer Code. Tippe auf „Kamera starten“.'); show('phone'); } });
 
@@ -912,8 +971,9 @@ renderStart();
 
 const SETUP = { saddleHeight: 'Sattelhöhe', setback: 'Sattel hinter Tretlager', tilt: 'Sattelneigung', barHeight: 'Lenkerhöhe', reach: 'Sattelspitze bis Lenker' };
 const COMPLAINTS = { knie: 'Knie', ruecken: 'Rücken/Nacken', haende: 'Hände', sitz: 'Sitzbereich' };
+const fillSetup = () => { for (const input of $('setup').elements) input.value = store.setup[input.name] ?? ''; };
+fillSetup();
 for (const input of $('setup').elements) {
-  input.value = store.setup[input.name] ?? '';
   input.addEventListener('input', () => {
     store.setup[input.name] = input.value;
     $('log-message').textContent = save() ? 'Gespeichert.' : 'Speichern nicht möglich (privater Modus?).';
@@ -957,7 +1017,7 @@ $('clear').addEventListener('click', () => {
   if (!confirm('Alle Messungen und Maße löschen?')) return;
   store = { setup: {}, entries: [], knees: [], baseline: false };
   save();
-  for (const input of $('setup').elements) input.value = '';
+  fillSetup();
   inseam.value = '';
   renderStart();
   renderLog();

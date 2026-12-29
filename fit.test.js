@@ -119,6 +119,21 @@ test('Beschwerden: nie Lenker tiefer oder weiter weg, Stopp hat Vorrang', () => 
   assert.equal(F.complaintTips(['knie', 'ruecken', 'haende', 'sitz']).filter(Boolean).length, 4);
 });
 
+test('Maßänderung passt zur Empfehlung', () => {
+  const change = (m) => F.recommendSide({ ...good, ...m }).change;
+  assert.deepEqual(change({ knee: 45 }), { saddleHeight: 5 });
+  assert.deepEqual(change({ knee: 20 }), { saddleHeight: -10 });
+  assert.deepEqual(change({ kops: 0.1 }), { setback: 5 });
+  assert.deepEqual(change({ kops: -0.1 }), { setback: -5 });
+  assert.equal(change({ trunk: 40 }), undefined);
+});
+
+test('Schräglage des Handys, hoch und quer', () => {
+  for (const g of [{ x: 0, y: -9.8, z: 0 }, { x: 9.8, y: 0, z: 0 }]) assert.deepEqual(F.tilt(g), { roll: 0, pitch: 0 });
+  assert.equal(Math.round(F.tilt({ x: 9.77, y: 0.85, z: 0 }).roll), 5);
+  assert.equal(Math.round(F.tilt({ x: 9.77, y: 0, z: -0.85 }).pitch), 5);
+});
+
 test('Startwert und Wiederholung', () => {
   assert.equal(F.startHeight(85), 751);
   assert.equal(F.startHeight(850), null);
